@@ -472,7 +472,6 @@ def _convert_session(sid, records, counters):
             "pre": p, "post": q, "agent_id": sub_line["agent_id"] if sub_line else None,
             "name": name, "turn": turn,
             "first_ts": min(r["ts_ns"] for r in (p, q) if r),
-            "role_src": first,
         }
 
     # ---- agents ------------------------------------------------------

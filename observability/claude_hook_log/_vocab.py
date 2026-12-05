@@ -31,5 +31,3 @@ COMPLETENESS_LABELS = frozenset({
     "parent-ambiguous",
     "parent-unmatched",
 })
-
-ERROR_TYPES = frozenset({"ToolError", "Cancelled"})
