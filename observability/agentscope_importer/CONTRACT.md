@@ -372,7 +372,9 @@ carried.
 - Timing: hook timestamps come from separate async processes and lag
   the real events. A paired tool span ends at the Post time and starts
   at the Post time minus `duration_ms`, so its duration stays exact.
-  Turn and subagent times come from hook timestamps.
+  When the Post has no usable `duration_ms`, the span starts at the Pre
+  time instead and its duration is only as exact as the hook
+  timestamps. Turn and subagent times come from hook timestamps.
 - No tokens, cost or model.
 - No session-end signal. Re-importing a session that has grown makes a
   second AgentScope run. The Fleet ledger records `span_conflict` and
