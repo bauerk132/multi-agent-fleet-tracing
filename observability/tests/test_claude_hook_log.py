@@ -901,6 +901,77 @@ class CliRefusals(unittest.TestCase):
             spans = json.load(handle)
         self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
 
+    # ---- HOOKLOG-SEC-1-6: limits and the in-write no-overwrite check ----------
+    # The literals below are on purpose: they must fail if a limit constant moves.
+
+    MIB16 = 16 * 1024 * 1024
+
+    def padded(self, total):
+        """A valid one-line log padded with blanks to exactly total bytes."""
+        head = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_pad") + b"\n"
+        return head + b" " * (total - len(head))
+
+    def test_input_of_exactly_16_mib_is_accepted(self):
+        data = self.padded(self.MIB16)
+        self.assertEqual(len(data), 16_777_216)
+        code, out, _ = self.call(["convert", self.write("a.jsonl", data), "--out", self.out])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["spans_written"], 2)
+
+    def test_input_of_16_mib_plus_one_byte_is_refused(self):
+        data = self.padded(self.MIB16 + 1)
+        self.assertEqual(len(data), 16_777_217)
+        self.assertRefused(["convert", self.write("a.jsonl", data), "--out", self.out],
+                           "input_too_large")
+
+    def test_two_inputs_totalling_exactly_16_mib_are_accepted_and_one_more_byte_is_not(self):
+        half = self.MIB16 // 2
+        first = self.write("a.jsonl", self.padded(half))
+        second = self.write("b.jsonl", b" " * half)
+        code, _, _ = self.call(["convert", first, second, "--out", self.out])
+        self.assertEqual(code, 0)
+        os.remove(self.out)
+        third = self.write("c.jsonl", b" " * (half + 1))
+        self.assertRefused(["convert", first, third, "--out", self.out], "input_too_large")
+
+    def pre_lines(self, count):
+        return b"\n".join(
+            line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_%05d" % i)
+            for i in range(count))
+
+    def test_exactly_10000_spans_succeed(self):
+        # N Pre lines of one turn give N tool spans and one turn span.
+        spans, _ = run(self.pre_lines(9_999).split(b"\n"))
+        self.assertEqual(len(spans), 10_000)
+        path = self.write("a.jsonl", self.pre_lines(9_999))
+        code, out, _ = self.call(["convert", path, "--out", self.out])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["spans_written"], 10_000)
+
+    def test_10001_spans_are_refused(self):
+        with self.assertRaises(convert.ConvertError) as ctx:
+            run(self.pre_lines(10_000).split(b"\n"))
+        self.assertEqual(ctx.exception.code, "too_many_spans")
+        path = self.write("a.jsonl", self.pre_lines(10_000))
+        self.assertRefused(["convert", path, "--out", self.out], "too_many_spans")
+
+    def test_output_appearing_during_conversion_is_not_overwritten(self):
+        real = convert.convert_lines
+
+        def appear(lines, session=None):
+            result = real(lines, session)
+            with open(self.out, "wb") as handle:  # created after the pre-check
+                handle.write(b"keep")
+            return result
+
+        with mock.patch.object(convert, "convert_lines", side_effect=appear):
+            code, out, err = self.call(["convert", FIX1, "--out", self.out])
+        self.assertEqual((code, json.loads(out)), (2, {"error": "output_exists"}))
+        with open(self.out, "rb") as handle:
+            self.assertEqual(handle.read(), b"keep")
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".tmp")], [])
+        self.assertNotIn(self.tmp, out + err)
+
     def test_malformed_lines_are_counted_not_crashes(self):
         data = b"\n".join([
             json.dumps({"ts": t(1), "event": ["x"], "session_id": A}).encode(),
