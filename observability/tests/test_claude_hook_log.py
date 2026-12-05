@@ -1669,6 +1669,132 @@ class MissingVersusUnsafeNames(unittest.TestCase):
         _, c = run([line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_ok")])
         self.assertEqual(c["tool_use_id_unsafe"], 0)
 
+class BoundaryCaps(unittest.TestCase):
+    """HOOKLOG-TST-2-10: each cap is tested at the limit and one past it."""
+
+    def tool_attrs(self, **kw):
+        lines = [line("PreToolUse", t(1), **kw)]
+        spans, c = run(lines)
+        tools = [s for s in spans if s["name"] == "tool.exec"]
+        self.assertEqual(len(tools), 1)
+        return tools[0]["attributes"], c
+
+    def test_tool_use_id_256_is_kept_and_257_is_not(self):
+        attrs, c = self.tool_attrs(tool_name="Bash", tool_use_id="t" * 256)
+        self.assertEqual(attrs["gen_ai.tool.call.id"], "t" * 256)
+        self.assertEqual(c["tool_use_id_unsafe"], 0)
+        attrs, c = self.tool_attrs(tool_name="Bash", tool_use_id="t" * 257)
+        self.assertNotIn("gen_ai.tool.call.id", attrs)
+        self.assertEqual(c["tool_use_id_unsafe"], 1)
+
+    def test_unsafe_tool_use_id_keeps_the_span_and_empty_one_drops_the_line(self):
+        attrs, c = self.tool_attrs(tool_name="Bash", tool_use_id="has space")
+        self.assertNotIn("gen_ai.tool.call.id", attrs)
+        self.assertEqual((c["tool_use_id_unsafe"], c["lines_unreadable"]), (1, 0))
+        for empty in ("", None):
+            with self.subTest(empty=empty):
+                spans, c = run([line("PreToolUse", t(1), tool_name="Bash", tool_use_id=empty),
+                                line("PreToolUse", t(2), tool_name="Bash", tool_use_id="toolu_ok")])
+                self.assertEqual(c["lines_unreadable"], 1)
+                self.assertEqual(c["tool_use_id_unsafe"], 0)
+                self.assertEqual(len([s for s in spans if s["name"] == "tool.exec"]), 1)
+
+    def test_tool_name_128_is_kept_and_129_is_not(self):
+        attrs, c = self.tool_attrs(tool_name="n" * 128, tool_use_id="toolu_a")
+        self.assertEqual(attrs["gen_ai.tool.name"], "n" * 128)
+        self.assertEqual((c["tool_name_unsafe"], c["tool_name_missing"]), (0, 0))
+        attrs, c = self.tool_attrs(tool_name="n" * 129, tool_use_id="toolu_a")
+        self.assertNotIn("gen_ai.tool.name", attrs)
+        self.assertEqual((c["tool_name_unsafe"], c["tool_name_missing"]), (1, 0))
+
+    def role_of(self, atype):
+        lines = [line("SubagentStart", t(1), scope="subagent", agent_id="ag1",
+                      agent_type=atype),
+                 line("SubagentStop", t(2), scope="subagent", agent_id="ag1",
+                      agent_type=atype)]
+        spans, c = run(lines)
+        span = agent(spans, A, "ag1")
+        return span["attributes"]["agent.role"], c["role_fallbacks"]
+
+    def test_agent_type_119_keeps_its_role_and_120_falls_back(self):
+        # The composed role is "subagent:" (9 chars) + type, capped at 128.
+        role, fallbacks = self.role_of("a" * 119)
+        self.assertEqual((role, len(role), fallbacks), ("subagent:" + "a" * 119, 128, 0))
+        role, fallbacks = self.role_of("a" * 120)
+        self.assertEqual((role, fallbacks), ("subagent", 1))
+
+    def test_typed_trailing_stop_loses_its_type_and_is_counted(self):
+        lines = [line("SubagentStop", t(2), scope="subagent", agent_id="ag9",
+                      agent_type="Explore")]
+        spans, c = run(lines)
+        span = agent(spans, A, "ag9")
+        self.assertEqual(span["attributes"]["agent.role"], "subagent")
+        self.assertEqual(c["trailing_stops"], 1)
+        self.assertEqual(c["role_fallbacks"], 0)
+        self.assertEqual(span["status"], "ok")
+
+    def test_safe_text_rejects_secret_prefixed_values(self):
+        for value in ("Bearer abc123", "bearer abc123", "sk-ant-synthetic",
+                      "SK-SYNTH", "ghp_" + "A" * 20, "token=abc", "password:abc",
+                      "AKIA" + "0" * 16, "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 10):
+            with self.subTest(value=value):
+                self.assertFalse(convert.safe_text(value))
+                self.assertFalse(convert.safe_text(value, 256))
+                attrs, c = self.tool_attrs(tool_name=value, tool_use_id="toolu_a")
+                self.assertNotIn("gen_ai.tool.name", attrs)
+                self.assertEqual(c["tool_name_unsafe"], 1)
+        self.assertTrue(convert.safe_text("tokenizer-v2"))
+
+
+class SafeTextMatchesBridge(unittest.TestCase):
+    """HOOKLOG-ZOO-2-12: the converter's copied rules cannot drift from the bridge."""
+
+    CORPUS = (
+        "synth.user@example.test", "sk-ant-SYNTH_SECRET_0001", "Bearer SYNTH_SECRET_0001",
+        "ghp_" + "A" * 36, "github_pat_" + "B" * 20, "glpat-" + "c" * 20,
+        "xoxb-" + "1" * 20, "AKIA" + "0" * 16, "ASIA" + "0" * 16,
+        "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 10,
+        "-----BEGIN RSA PRIVATE KEY-----", "C:\\Users\\synthetic\\x", "C:/x",
+        "/home/synthetic/.ssh/id_rsa", "\\\\server\\share", "token=SYNTH", "password: x",
+        "api_key=1", "A" * 256, "A" * 257, "\x1b[31m", "\x7f", "a\nb", "", "Bash(rm -rf /)",
+        "text with spaces", "[REDACTED]", "-leading", "_leading", ".dot",
+        "Read", "Edit", "Bash", "WebFetch", "mcp__github__get_issue",
+        "claude-opus-4-1-20250805", "toolu_01ABCdef", "tokenizer-v2", "gen_ai.usage",
+        "Task.v2:beta", "fleet@v2", "x+y", "session-42", "v1.2.3", "node:18", "A",
+    )
+    NON_STRING = (None, 1, 1.5, float("nan"), b"Read", ["Read"], {"a": 1}, object())
+
+    def bridge_accepts(self, value):
+        try:
+            bridge._safe_text(value, "synthetic", limit=256)
+            return True
+        except bridge.BridgeError:
+            return False
+
+    def test_patterns_and_flags_match_the_bridge(self):
+        for name in ("EMAIL_RE", "SECRET_VALUE_RE", "ABSOLUTE_PATH_RE", "SAFE_METADATA_RE"):
+            with self.subTest(name=name):
+                ours, theirs = getattr(convert, name), getattr(bridge, name)
+                self.assertEqual(ours.pattern, theirs.pattern)
+                self.assertEqual(ours.flags, theirs.flags)
+
+    def test_safe_text_with_limit_256_matches_the_bridge_on_the_corpus(self):
+        surrogate = json.loads('"\\ud800"')       # built at run time, kept in memory
+        for value in self.CORPUS + (surrogate, "a" + surrogate):
+            with self.subTest(value=repr(value)[:60]):
+                self.assertEqual(convert.safe_text(value, 256), self.bridge_accepts(value))
+
+    def test_non_string_inputs_are_rejected_like_the_bridge(self):
+        for value in self.NON_STRING:
+            with self.subTest(value=repr(value)[:40]):
+                self.assertIs(convert.safe_text(value, 256), False)
+                self.assertFalse(self.bridge_accepts(value))
+
+    def test_default_limit_is_the_name_cap(self):
+        self.assertEqual(convert.MAX_NAME_CHARS, 128)
+        self.assertTrue(convert.safe_text("A" * 128))
+        self.assertFalse(convert.safe_text("A" * 129))
+
 
 if __name__ == "__main__":
     unittest.main()
