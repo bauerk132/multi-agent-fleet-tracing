@@ -164,8 +164,9 @@ class HookLogRedelivery(unittest.TestCase):
     def test_redelivery_marks_every_item_already_imported(self):
         """Second live delivery of the same bytes: every item is already_imported.
 
-        The top-level outcome is not asserted: a clean re-delivery can still
-        report "partial" because the local receipt quality is not "complete".
+        HOOKLOG-CON-3-9: the second delivery's fleet receipt says so too, and
+        its top-level outcome is "partial" (tree-mode runs are always partial
+        in AgentScope, CONTRACT §7), the same as the first.
         """
         raw = converter_snapshot()
         raws = [canonical_bytes(doc) for doc in canonical_documents(raw)]
@@ -185,6 +186,8 @@ class HookLogRedelivery(unittest.TestCase):
         self.assertEqual(len(second["deliveries"]), len(raws))
         for item in second["deliveries"]:
             self.assertIs(item["already_imported"], True)
+        self.assertIs(second["fleet_receipt"]["already_imported"], True)
+        self.assertEqual(second["outcome"], "partial")
 
 
 class HookLogProducerGate(unittest.TestCase):

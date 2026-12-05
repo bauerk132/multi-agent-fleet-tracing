@@ -89,7 +89,7 @@ order depends only on content, not on line order (R-10, R-11).
 | Post with no Pre | start from `ts − duration_ms` if usable, else null + `start-missing` | A usable `duration_ms` is a finite number from 0 to 1e10. A bad one (negative, non-numeric, NaN, infinite, too big) is ignored and counted (`durations_ignored`); the line stays readable. |
 | SubagentStart..SubagentStop, same `(session_id, agent_id)` | one **subagent span**: `agent.run`, `agent.role=subagent:<agent_type>` | Turn = the **Start's** `prompt_id`. The Stop often carries the next turn's id. Status ok if a Stop was seen, else unknown + `end-missing`. `agent_type` must pass the safe-text check and the composed role is capped at 128 chars; otherwise the role is `subagent` (counted). |
 | tool event with `scope=subagent` | tool span whose parent is that `agent_id`'s span | Native link: `agent_id` is on the hook line. If the agent has no Start or Stop, a start-less subagent span is made for it. |
-| SubagentStop with no Start (the **trailing stops**) | subagent span, `agent.role=subagent`, start null, end = Stop `ts`, status ok, `start-missing`, parent = turn of its own `prompt_id` | These are systematic: one closes almost every turn in the real log (7 so far), usually with `agent_type ""` and no tool calls. A typed one is handled the same way: it loses its type (role `subagent`) and is counted in `trailing_stops`. Kept and labelled. Status **ok**, not unknown, so they do not turn every turn and run to `unknown` (R-06). They get no `parent-*` label, because no match was attempted. |
+| SubagentStop with no Start (the **trailing stops**) | subagent span, `agent.role=subagent`, start null, end = Stop `ts`, status ok, `start-missing`, parent = turn of its own `prompt_id`, or the turn of its earliest tool call when the agent ran tools | These are systematic: one closes almost every turn in the real log (7 so far), usually with `agent_type ""` and no tool calls. A typed one is handled the same way: it loses its type (role `subagent`) and is counted in `trailing_stops`. Kept and labelled. Status **ok**, not unknown, so they do not turn every turn and run to `unknown` (R-06). They get no `parent-*` label, because no match was attempted. |
 | everything else (`input`, `error`, `response_chars`, `agent_transcript_path`, `last_message_chars`) | **not carried** | Metadata-only (CONTRACT §3). `input.subagent_type` is read only for matching (§4). |
 
 **Duplicates and collisions (R-05).** Span ids must be unique before
@@ -237,12 +237,14 @@ Tests:
 - **Real pipeline:** an acceptance test through the real AgentScope
   `import_bytes`, skipped cleanly when AgentScope/pydantic are absent,
   with null-start, multi-root and child-outlives-parent spans.
-- **End to end:** `deliver_snapshot` into a temp ledger against a
-  stub server, then re-delivery. Assert
-  `fleet_receipt.already_imported` and every
-  `deliveries[*].already_imported` (R-04). The top-level `outcome` is
-  `partial` both times, because tree-mode runs are always `partial`
-  in AgentScope.
+- **End to end:** `deliver_snapshot` into an in-memory ledger
+  (`:memory:`) against a stub server, then re-delivery. On the second
+  delivery assert `fleet_receipt.already_imported` is true and every
+  `deliveries[*].already_imported` is true (R-04). The top-level
+  `outcome` is `partial` both times, and the test asserts it for the
+  second delivery: tree-mode runs are always `partial` in AgentScope
+  (CONTRACT §7, the product ladder; the fleet receipt quality is a
+  separate ladder).
 
 ## 7. Verification (real data, local only)
 
