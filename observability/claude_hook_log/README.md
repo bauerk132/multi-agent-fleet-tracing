@@ -40,8 +40,12 @@ except `no_spans` (exit 1). Bad arguments print `error: invalid arguments` (exit
 ## Counters
 
 All integers, printed on success. Each counter is **line-level** (it counts
-input lines), or **field-level** (it counts a field or a span on a line that
-was otherwise used).
+input lines), **field-level** (it counts lines that have a given field value;
+it looks at every readable line of a mapped event that is in the requested
+session and is not an exact duplicate, so it also counts a line that later
+becomes a `conflicting_duplicates`, and it never counts an unreadable,
+ignored, other-session or exact-duplicate line), or **span-level** (it counts
+spans or subagents, not lines).
 
 Line-level counters put every physical input line in exactly one bucket, blank
 lines included:
@@ -62,13 +66,13 @@ duplicate, then used or conflicting duplicate.
 - `duplicate_lines` (line-level): byte-identical lines collapsed.
 - `conflicting_duplicates` (line-level): extra differing Pre, Post, Start or Stop lines for one id; the earliest is kept.
 - `lines_used` (line-level): lines that fed a span, one per kept Pre, Post, Start or Stop.
-- `durations_ignored` (field-level): a `duration_ms` that is not a number from 0 to 1e10 (negative, string, bool, list, dict, NaN, infinity, too big). The line stays readable and is handled as if `duration_ms` were absent: a Post starts at its Pre, or has `start-missing` with no Pre. `null` or absent is not counted.
-- `inputs_not_carried` (field-level): used or conflicting lines with an `input` field (dropped).
-- `null_prompt_lines` (field-level): null `prompt_id`; joins turn `turn.id="0"`.
+- `durations_ignored` (field-level): a `duration_ms` that is not a number from 0 to 1e10 (negative, string, bool, list, dict, NaN, infinity, too big). The line stays readable and is handled as if `duration_ms` were absent: a Post starts at its Pre, or has `start-missing` with no Pre. `null` or absent is not counted. Counts Pre, Post and PostToolUseFailure lines only, and counts such a line even when it ends up as a `conflicting_duplicates`.
+- `inputs_not_carried` (field-level): used or conflicting lines of any of the five events that have an `input` key, even a `null` one (dropped).
+- `null_prompt_lines` (field-level): a line of any of the five events whose `prompt_id` is null, absent, empty or not a string. It counts the line even when the other line of its pair supplies the turn, and even when the line ends up as a `conflicting_duplicates`. The span joins turn `turn.id="0"` only when no line of that span has a `prompt_id`.
 - `parent_ambiguous`, `parent_inferred`, `parent_unmatched` (span-level, one per subagent with a Start): parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
 - `role_fallbacks` (span-level): subagent role reduced to `subagent`.
-- `tool_name_missing` (span-level): no `tool_name` (absent, null, empty or not a string) on the Pre or the Post; `gen_ai.tool.name` omitted.
-- `tool_name_unsafe` (span-level): a tool name was present but failed the safe-text check; `gen_ai.tool.name` omitted.
+- `tool_name_missing` (span-level, one per tool span): neither the Pre nor the Post has a `tool_name` (absent, null, empty or not a string); `gen_ai.tool.name` omitted. A tool span whose Pre or Post has one is not counted.
+- `tool_name_unsafe` (span-level, one per tool span): the tool name used (the Pre's, or the Post's when the Pre has none) failed the safe-text check; `gen_ai.tool.name` omitted.
 - `tool_use_id_unsafe` (span-level): the `tool_use_id` failed the safe-text check (up to 256 characters); `gen_ai.tool.call.id` omitted. The span is still written.
 - `trailing_stops` (span-level): any SubagentStop with no Start, typed or not. A typed one loses its type: its role is `subagent`.
 
