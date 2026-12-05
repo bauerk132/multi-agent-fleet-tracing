@@ -744,5 +744,228 @@ class LiveClaudeCodeGapTests(unittest.TestCase):
                 self.assertNotIn(value, message)
 
 
+HOOK_TRACE = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+HOOK_SESSION = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+HOOK_TOOL_ERROR = cc_mapping.SAFE_MSG["tool"]
+
+
+def _hook_attrs(**extra):
+    base = {
+        "agent.name": "claude-code", "observation.source": "hook-log",
+        "agent.role": "main", "session.id": HOOK_SESSION,
+    }
+    base.update(extra)
+    return base
+
+
+def hook_log_spans():
+    return [
+        {"traceId": HOOK_TRACE, "spanId": "1111111111111111", "name": "agent.run",
+         "startTimeUnixNano": 1764890506390000000, "endTimeUnixNano": 1764890509000000000,
+         "status": "ok",
+         "attributes": _hook_attrs(**{"turn.id": "1", "observation.completeness": "derived"})},
+        {"traceId": HOOK_TRACE, "spanId": "2222222222222222",
+         "parentSpanId": "1111111111111111", "name": "tool.exec",
+         "startTimeUnixNano": 1764890506800000000, "endTimeUnixNano": 1764890507019000000,
+         "status": "ok",
+         "attributes": _hook_attrs(**{
+             "gen_ai.tool.name": "mcp__hivemind__memory_write",
+             "gen_ai.tool.call.id": "toolu_01SYNTHETIC0001"})},
+        {"traceId": HOOK_TRACE, "spanId": "3333333333333333",
+         "parentSpanId": "2222222222222222", "name": "agent.run",
+         "startTimeUnixNano": 1764890506546000000, "status": "unknown",
+         "attributes": _hook_attrs(**{
+             "agent.role": "subagent:Explore",
+             "observation.completeness": "end-missing+parent-inferred"})},
+        {"traceId": HOOK_TRACE, "spanId": "4444444444444444",
+         "parentSpanId": "1111111111111111", "name": "tool.exec",
+         "startTimeUnixNano": 1764890508000000000, "endTimeUnixNano": 1764890508100000000,
+         "status": {"code": 2, "message": HOOK_TOOL_ERROR},
+         "attributes": _hook_attrs(**{
+             "gen_ai.tool.name": "Bash",
+             "gen_ai.tool.call.id": "toolu_01SYNTHETIC0002",
+             "error.type": "ToolError"})},
+        {"traceId": HOOK_TRACE, "spanId": "5555555555555555",
+         "parentSpanId": "1111111111111111", "name": "tool.exec",
+         "startTimeUnixNano": 1764890508200000000, "endTimeUnixNano": 1764890508300000000,
+         "status": "cancelled",
+         "attributes": _hook_attrs(**{
+             "gen_ai.tool.name": "Bash",
+             "gen_ai.tool.call.id": "toolu_01SYNTHETIC0003",
+             "error.type": "Cancelled"})},
+    ]
+
+
+def hook_log_raw(spans=None):
+    return json.dumps(
+        hook_log_spans() if spans is None else spans, sort_keys=True,
+    ).encode("utf-8")
+
+
+class LiveHookLogBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = ledger.open_ledger(":memory:")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def assert_refused(self, spans, message=None):
+        with patch.object(bridge, "_deliver_document") as send, \
+                patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(
+                    self.conn, hook_log_raw(spans), "claude-code",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        text = str(caught.exception)
+        if message is not None:
+            self.assertIn(message, text)
+        return text
+
+    def test_hook_log_array_passes_gate_and_validation(self):
+        raw = hook_log_raw()
+        kind, parsed, documents, _norm = bridge._parse_source_snapshot(
+            raw, "claude-code", live=False, strict=True
+        )
+        self.assertEqual(kind, "spans")
+        bridge._check_live_claude_code_spans(kind, parsed)
+        self.assertTrue(documents)
+        for document in documents:
+            bridge.validate_artifact(
+                document, canonical_bytes(document),
+                bridge.ImportSettings().max_bytes_per_import,
+            )
+            self.assertEqual(document["run"]["metadata"]["producer"], "claude-code")
+            self.assertFalse(bridge._carries_synthetic_marker(document))
+
+    def test_hook_log_array_delivered_live(self):
+        with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
+            result = deliver_snapshot(
+                self.conn, hook_log_raw(), "claude-code",
+                "http://127.0.0.1:8765", "fake-token", live=True,
+            )
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(result["mode"], "live")
+        self.assertEqual(ledger.counts(self.conn)["imports"], 1)
+
+    def test_hook_log_llm_call_refused(self):
+        spans = hook_log_spans()
+        spans[1]["name"] = "llm.call"
+        self.assert_refused(spans, message="span name is not one the adapter emits")
+
+    def test_hook_log_hook_exec_refused(self):
+        spans = hook_log_spans()
+        spans[1]["name"] = "hook.exec"
+        self.assert_refused(spans, message="span name is not one the adapter emits")
+
+    def test_hook_log_otel_only_attribute_keys_refused(self):
+        for key, value in (
+            ("gen_ai.usage.input_tokens", 5),
+            ("gen_ai.usage.output_tokens", 5),
+            ("gen_ai.usage.cache_read.input_tokens", 5),
+            ("gen_ai.usage.cache_creation.input_tokens", 5),
+            ("gen_ai.request.model", "CANARY-MODEL-7a3f"),
+            ("fleet.span", "x"),
+            ("fleet.trace", "x"),
+        ):
+            with self.subTest(key=key):
+                spans = hook_log_spans()
+                spans[0]["attributes"][key] = value
+                text = self.assert_refused(
+                    spans, message="attribute the adapter never emits"
+                )
+                self.assertNotIn(key, text)
+                self.assertNotIn("CANARY-MODEL-7a3f", text)
+
+    def test_hook_log_extra_span_field_refused(self):
+        spans = hook_log_spans()
+        spans[1]["kind"] = 1
+        self.assert_refused(spans, message="field the adapter never emits")
+
+    def test_mixed_sources_refused(self):
+        mixed = hook_log_spans() + claude_code_spans()
+        self.assert_refused(mixed, message="mixed sources")
+        reverse = claude_code_spans() + hook_log_spans()
+        self.assert_refused(reverse, message="mixed sources")
+
+    def test_unknown_or_missing_source_refused(self):
+        # Safe-looking unknown values reach the gate. Empty, non-string and
+        # missing values are refused earlier by the general parse checks.
+        for source in ("hook-logs", "hook", "CANARY-SRC-8c1d"):
+            with self.subTest(source=source):
+                spans = hook_log_spans()
+                spans[1]["attributes"]["observation.source"] = source
+                text = self.assert_refused(
+                    spans, message="observation.source otel-export or hook-log"
+                )
+                if source.startswith("CANARY"):
+                    self.assertNotIn(source, text)
+        for source in ("", None, 7):
+            with self.subTest(source=source):
+                spans = hook_log_spans()
+                spans[1]["attributes"]["observation.source"] = source
+                self.assert_refused(spans)
+        spans = hook_log_spans()
+        spans[1]["attributes"].pop("observation.source")
+        self.assert_refused(spans)
+
+    def test_wrong_agent_name_refused(self):
+        spans = hook_log_spans()
+        spans[0]["attributes"]["agent.name"] = "CANARY-AGENT-2b9e"
+        text = self.assert_refused(spans)
+        self.assertNotIn("CANARY-AGENT-2b9e", text)
+
+    def test_refusal_messages_do_not_echo_values(self):
+        canary = "CANARY-VAL-4e6a"
+        cases = []
+        spans = hook_log_spans()
+        spans[1]["name"] = canary
+        cases.append(spans)
+        spans = hook_log_spans()
+        spans[1]["attributes"][canary] = canary
+        cases.append(spans)
+        spans = hook_log_spans()
+        spans[1][canary] = canary
+        cases.append(spans)
+        spans = hook_log_spans()
+        spans[1]["attributes"]["observation.source"] = canary
+        cases.append(spans)
+        for index, spans in enumerate(cases):
+            with self.subTest(case=index):
+                self.assertNotIn(canary, self.assert_refused(spans))
+
+    def test_refusal_hint_names_both_converters(self):
+        with self.assertRaises(BridgeError) as caught:
+            bridge._check_live_claude_code_spans("otlp", [])
+        text = str(caught.exception)
+        self.assertIn("python -m claude_code_plugin convert", text)
+        self.assertIn("python -m claude_hook_log convert", text)
+
+    def test_hook_log_constants_pinned(self):
+        self.assertEqual(
+            bridge.LIVE_CLAUDE_CODE_SOURCES, frozenset({"otel-export", "hook-log"})
+        )
+        self.assertEqual(
+            bridge.LIVE_HOOK_LOG_SPAN_NAMES, frozenset({"agent.run", "tool.exec"})
+        )
+        self.assertEqual(
+            bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS,
+            frozenset({
+                "agent.name", "agent.role", "session.id", "turn.id",
+                "observation.source", "observation.completeness",
+                "gen_ai.tool.name", "gen_ai.tool.call.id", "error.type",
+            }),
+        )
+        self.assertLessEqual(
+            bridge.LIVE_HOOK_LOG_SPAN_NAMES, bridge.LIVE_CLAUDE_CODE_SPAN_NAMES
+        )
+        self.assertLessEqual(
+            bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS, bridge.LIVE_CLAUDE_CODE_ATTRIBUTE_KEYS
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

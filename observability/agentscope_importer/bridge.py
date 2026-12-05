@@ -77,6 +77,18 @@ LIVE_CLAUDE_CODE_ATTRIBUTE_KEYS = frozenset({
     "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
     "observation.completeness", "observation.source", "session.id", "turn.id",
 })
+# What the claude_hook_log converter emits (claude_hook_log/_vocab.py), copied
+# by value so the bridge does not import it. tests/test_agentscope_bridge_live.py
+# pins these equal to literal sets. A hook-log span may use only these span
+# names and attribute keys; it cannot borrow llm.call, hook.exec or the
+# token and model keys from the otel-export path.
+LIVE_CLAUDE_CODE_SOURCES = frozenset({"otel-export", "hook-log"})
+LIVE_HOOK_LOG_SPAN_NAMES = frozenset({"agent.run", "tool.exec"})
+LIVE_HOOK_LOG_ATTRIBUTE_KEYS = frozenset({
+    "agent.name", "agent.role", "session.id", "turn.id",
+    "observation.source", "observation.completeness",
+    "gen_ai.tool.name", "gen_ai.tool.call.id", "error.type",
+})
 TOP_LEVEL_KEYS = frozenset({"schema_version", "source", "run", "spans", "events"})
 RUN_KEYS = frozenset({"native_id", "status", "started_at", "ended_at", "metadata"})
 SPAN_KEYS = frozenset({
@@ -1858,30 +1870,46 @@ def _import_input(raw, parsed, source_kind, live, normalization):
 
 
 def _check_live_claude_code_spans(source_kind, parsed):
-    """Refuse live Claude Code input unless it is the adapter's span array.
+    """Refuse live Claude Code input unless it is a converter's span array.
 
-    Only the claude_code_plugin adapter's JSON array of flat spans is
-    accepted. Every span must carry agent.name "claude-code" and
-    observation.source "otel-export". Every span must also use only the
-    fields, span names and attribute keys the adapter emits (the
-    LIVE_CLAUDE_CODE_* constants). Attribute values, keys and names are
-    never echoed in the refusal message.
+    Only the JSON array of flat spans from `claude_code_plugin convert`
+    (observation.source "otel-export") or `claude_hook_log convert`
+    (observation.source "hook-log") is accepted. Every span must carry
+    agent.name "claude-code" and an observation.source in
+    LIVE_CLAUDE_CODE_SOURCES, and all spans in one array must share the
+    same source; a mixed array is refused. otel-export spans may use only
+    the fields, span names and attribute keys the adapter emits (the
+    LIVE_CLAUDE_CODE_* constants). hook-log spans may use the same span
+    fields but only the span names and attribute keys in the
+    LIVE_HOOK_LOG_* constants. Attribute values, keys and names are never
+    echoed in the refusal message.
     """
     if source_kind != "spans":
-        raise BridgeError("live Claude Code input must be the adapter's JSON span array; run `python -m claude_code_plugin convert` first")
+        raise BridgeError("live Claude Code input must be a converter's JSON span array; run `python -m claude_code_plugin convert` or `python -m claude_hook_log convert` first")
     if not parsed:
         raise BridgeError("live Claude Code input contains no spans")
+    batch_source = None
     for span in parsed:
         attributes = span.get("attributes") if isinstance(span, dict) else None
         if (not isinstance(attributes, dict)
                 or attributes.get("agent.name") != "claude-code"
-                or attributes.get("observation.source") != "otel-export"):
-            raise BridgeError("live Claude Code spans must carry agent.name claude-code and observation.source otel-export")
+                or not isinstance(attributes.get("observation.source"), str)
+                or attributes["observation.source"] not in LIVE_CLAUDE_CODE_SOURCES):
+            raise BridgeError("live Claude Code spans must carry agent.name claude-code and observation.source otel-export or hook-log")
+        source = attributes["observation.source"]
+        if batch_source is None:
+            batch_source = source
+        elif source != batch_source:
+            raise BridgeError("live Claude Code spans must all share one observation.source; mixed sources are refused")
         if set(span) - LIVE_CLAUDE_CODE_SPAN_KEYS:
             raise BridgeError("live Claude Code span carries a field the adapter never emits")
-        if span.get("name") not in LIVE_CLAUDE_CODE_SPAN_NAMES:
+        if source == "hook-log":
+            names, keys = LIVE_HOOK_LOG_SPAN_NAMES, LIVE_HOOK_LOG_ATTRIBUTE_KEYS
+        else:
+            names, keys = LIVE_CLAUDE_CODE_SPAN_NAMES, LIVE_CLAUDE_CODE_ATTRIBUTE_KEYS
+        if span.get("name") not in names:
             raise BridgeError("live Claude Code span name is not one the adapter emits")
-        if set(attributes) - LIVE_CLAUDE_CODE_ATTRIBUTE_KEYS:
+        if set(attributes) - keys:
             raise BridgeError("live Claude Code span carries an attribute the adapter never emits")
 
 
@@ -1909,17 +1937,18 @@ def deliver_snapshot(conn, raw, producer, server, token, settings=None, *, synth
     "claude-code". Live Copilot delivery normalizes raw Copilot exporter
     spans (name mapping, attribute sanitizing) before validation. Live
     Claude Code delivery applies no normalization: the input must be the
-    claude_code_plugin adapter's JSON span array (`python -m
-    claude_code_plugin convert`), non-empty, with every span's agent.name
-    "claude-code" and observation.source "otel-export"; any other shape is
-    refused before import or delivery. Every document's producer must equal
+    converter's JSON span array (`python -m claude_code_plugin convert` or
+    `python -m claude_hook_log convert`), non-empty, with every span's
+    agent.name "claude-code" and one shared observation.source of
+    "otel-export" or "hook-log"; any other shape is refused before import
+    or delivery. Every document's producer must equal
     the requested producer. Live delivery never accepts a synthetic-only
     acknowledgment. Both acknowledgments must be exact booleans (True or
     False); anything else is refused before any import or delivery.
     Live delivery also refuses, before any import, a snapshot with a
     duplicate span id or a parent cycle. Live Claude Code delivery also
-    refuses any span field, span name or attribute key the adapter never
-    emits, and live delivery of either producer refuses any document
+    refuses any span field, span name or attribute key the converter for
+    its observation.source never emits, and live delivery of either producer refuses any document
     carrying a "synthetic" attribute.
     """
     if not isinstance(live, bool) or not isinstance(synthetic_only, bool):
