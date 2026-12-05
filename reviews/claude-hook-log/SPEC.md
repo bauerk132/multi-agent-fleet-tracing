@@ -89,7 +89,7 @@ order depends only on content, not on line order (R-10, R-11).
 | Post with no Pre | start from `ts − duration_ms` if usable, else null + `start-missing` | A usable `duration_ms` is a finite number from 0 to 1e10. A bad one (negative, non-numeric, NaN, infinite, too big) is ignored and counted (`durations_ignored`); the line stays readable. |
 | SubagentStart..SubagentStop, same `(session_id, agent_id)` | one **subagent span**: `agent.run`, `agent.role=subagent:<agent_type>` | Turn = the **Start's** `prompt_id`. The Stop often carries the next turn's id. Status ok if a Stop was seen, else unknown + `end-missing`. `agent_type` must pass the safe-text check and the composed role is capped at 128 chars; otherwise the role is `subagent` (counted). |
 | tool event with `scope=subagent` | tool span whose parent is that `agent_id`'s span | Native link: `agent_id` is on the hook line. If the agent has no Start or Stop, a start-less subagent span is made for it. |
-| SubagentStop with no Start (the **untyped trailing stops**) | subagent span, `agent.role=subagent`, start null, end = Stop `ts`, status ok, `start-missing`, parent = turn of its own `prompt_id` | These are systematic: one closes almost every turn in the real log (7 so far), with `agent_type ""` and no tool calls. Kept and labelled. Status **ok**, not unknown, so they do not turn every turn and run to `unknown` (R-06). They get no `parent-*` label, because no match was attempted. |
+| SubagentStop with no Start (the **trailing stops**) | subagent span, `agent.role=subagent`, start null, end = Stop `ts`, status ok, `start-missing`, parent = turn of its own `prompt_id` | These are systematic: one closes almost every turn in the real log (7 so far), usually with `agent_type ""` and no tool calls. A typed one is handled the same way: it loses its type (role `subagent`) and is counted in `trailing_stops`. Kept and labelled. Status **ok**, not unknown, so they do not turn every turn and run to `unknown` (R-06). They get no `parent-*` label, because no match was attempted. |
 | everything else (`input`, `error`, `response_chars`, `agent_transcript_path`, `last_message_chars`) | **not carried** | Metadata-only (CONTRACT §3). `input.subagent_type` is read only for matching (§4). |
 
 **Duplicates and collisions (R-05).** Span ids must be unique before
@@ -173,7 +173,8 @@ outlives its parent tool span. The bridge and AgentScope accept that
    about 10× (20 of 36 sample pairs run under 30 ms natively but
    would show ≥ 280 ms). **Choice:** a paired tool span ends at Post
    `ts` and starts at Post `ts − duration_ms`, which keeps the native
-   duration exact. Pre `ts` is used only when no Post exists. Turn
+   duration exact. Pre `ts` is the start only when the Post has no usable
+   `duration_ms` (including when there is no Post). Turn
    and subagent spans use hook times. Every span then sits about one
    hook latency late, consistently. A tool's start can therefore land
    slightly before its subagent's hook-stamped Start; the bridge and
