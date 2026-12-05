@@ -21,6 +21,8 @@ from . import _vocab
 
 MAX_SPANS = 10_000
 MAX_NAME_CHARS = 128
+# duration_ms above this is not a duration (about 115 days); the line is unreadable.
+MAX_DURATION_MS = 1e10
 
 UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
@@ -108,6 +110,11 @@ def _is_num(value):
         and value not in (float("inf"), float("-inf"))
 
 
+def _duration_ok(value):
+    """True when value is a finite number with 0 <= value <= MAX_DURATION_MS."""
+    return _is_num(value) and 0 <= value <= MAX_DURATION_MS
+
+
 def _ts_ns(value):
     if not isinstance(value, str):
         return None
@@ -136,8 +143,10 @@ def _parse_line(raw):
     ts_ns = _ts_ns(obj.get("ts"))
     if not is_uuid(sid) or ts_ns is None or ts_ns < 0:
         return None
+    if not isinstance(event, str):
+        return None
     if event not in EVENTS:
-        return "ignored" if isinstance(event, str) else None
+        return "ignored"
     rec = {
         "event": event,
         "sid": sid.lower(),
@@ -158,7 +167,9 @@ def _parse_line(raw):
         rec["tool_use_id"] = tuid
         rec["tool_name"] = obj.get("tool_name") if isinstance(obj.get("tool_name"), str) else None
         dur = obj.get("duration_ms")
-        rec["duration_ms"] = dur if _is_num(dur) and dur >= 0 else None
+        if dur is not None and not _duration_ok(dur):
+            return None
+        rec["duration_ms"] = dur
         rec["is_interrupt"] = obj.get("is_interrupt") is True
         sub = None
         inp = obj.get("input")

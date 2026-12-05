@@ -546,6 +546,68 @@ class Duplicates(Base):
         self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
 
 
+class MalformedLines(unittest.TestCase):
+    """HOOKLOG-SEC-1-1: one malformed line is counted, never a crash."""
+
+    def test_non_string_event_is_unreadable(self):
+        for event in ([], {}, ["a"], {"a": 1}, 7, 1.5, True, None):
+            with self.subTest(event=event):
+                raw = json.dumps({"ts": t(1), "event": event, "session_id": A,
+                                  "prompt_id": "p1", "tool_use_id": "toolu_e",
+                                  "agent_id": "ag"}).encode()
+                spans, c = run([raw])
+                self.assertEqual((spans, c["lines_unreadable"], c["events_ignored"]),
+                                 ([], 1, 0))
+
+    def test_duration_out_of_range_is_unreadable(self):
+        huge = 10 ** 400
+        for dur in (1e308, 1.8e302, 1e11, 1e10 + 1, huge, -1, -0.5, -1e308,
+                    "5", True, False, [1], {"a": 1}):
+            with self.subTest(duration_ms=dur):
+                post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
+                            duration_ms=dur)
+                spans, c = run([post])
+                self.assertEqual((spans, c["lines_unreadable"]), ([], 1))
+
+    def test_unreadable_post_leaves_the_pre_as_end_missing(self):
+        pre = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_q")
+        post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
+                    duration_ms=1e308)
+        spans, c = run([pre, post])
+        self.assertEqual(c["lines_unreadable"], 1)
+        span = tool(spans, A, "toolu_q")
+        self.assertEqual(span["status"], "unknown")
+        self.assertEqual(span["attributes"]["observation.completeness"], "end-missing")
+
+    def test_duration_bounds_are_inclusive_and_absent_is_fine(self):
+        for dur in (0, 0.0, 1, 12.5, 1e10, 10 ** 10):
+            with self.subTest(duration_ms=dur):
+                post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
+                            duration_ms=dur)
+                spans, c = run([post])
+                self.assertEqual(c["lines_unreadable"], 0)
+                self.assertGreaterEqual(tool(spans, A, "toolu_q")["startTimeUnixNano"], 0)
+        for extra in ({}, {"duration_ms": None}):
+            with self.subTest(extra=extra):
+                post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
+                            **extra)
+                spans, c = run([post])
+                self.assertEqual(c["lines_unreadable"], 0)
+                self.assertEqual(
+                    tool(spans, A, "toolu_q")["attributes"]["observation.completeness"],
+                    "start-missing")
+
+    def test_one_bad_line_does_not_spoil_the_others(self):
+        good = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_ok",
+                    duration_ms=5)
+        bad_event = json.dumps({"ts": t(1), "event": ["x"], "session_id": A}).encode()
+        bad_dur = line("PostToolUse", t(3), tool_name="Bash", tool_use_id="toolu_bd",
+                       duration_ms=1e308)
+        spans, c = run([bad_event, good, bad_dur])
+        self.assertEqual(c["lines_unreadable"], 2)
+        self.assertIn(sid(A, "tool", "toolu_ok"), {s["spanId"] for s in spans})
+
+
 class Privacy(Base):
     def test_canaries_absent_from_output_bytes(self):
         raw = convert.serialize(self.spans)
@@ -710,6 +772,44 @@ class CliRefusals(unittest.TestCase):
         with open(self.out, encoding="ascii") as handle:
             spans = json.load(handle)
         self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
+
+    def test_malformed_lines_are_counted_not_crashes(self):
+        data = b"\n".join([
+            json.dumps({"ts": t(1), "event": ["x"], "session_id": A}).encode(),
+            json.dumps({"ts": t(1), "event": {"x": 1}, "session_id": A}).encode(),
+            line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_o"),
+            line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_o",
+                 duration_ms=1e308),
+        ])
+        code, out, err = self.call(["convert", self.write("bad.jsonl", data),
+                                    "--out", self.out])
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual(result["lines_unreadable"], 3)
+        self.assertEqual(result["spans_written"], 2)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_unexpected_exception_is_internal_error(self):
+        for exc in (RuntimeError("CANARY_INPUT_7f3a"), OverflowError("CANARY_INPUT_7f3a"),
+                    RecursionError("CANARY_INPUT_7f3a"), MemoryError("CANARY_INPUT_7f3a")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(convert, "convert_lines", side_effect=exc):
+                    code, out, err = self.call(["convert", FIX1, "--out", self.out])
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(out), {"error": "internal_error"})
+                self.assertEqual(err, "")
+                self.assertNotIn("CANARY", out + err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertFalse(os.path.exists(self.out))
+                self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".tmp")], [])
+
+    def test_unexpected_exception_in_serialize_is_internal_error(self):
+        with mock.patch.object(convert, "serialize", side_effect=ValueError("x")):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "internal_error")
+
+    def test_internal_error_in_readme_refusal_table(self):
+        with open(os.path.join(ROOT, "claude_hook_log", "README.md"), encoding="utf-8") as h:
+            self.assertIn("| `internal_error` |", h.read())
 
     def test_usage_error_is_fixed_text(self):
         code, out, err = self.call(["convert", "CANARY_INPUT_7f3a"])

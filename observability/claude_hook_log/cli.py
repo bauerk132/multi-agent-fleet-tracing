@@ -8,6 +8,8 @@ Each prints {"error": "<code>"} and exits 2, except no_spans (exit 1):
 
   input_too_large    the inputs together are more than MAX_TOTAL_BYTES bytes
   input_unreadable   an input cannot be opened or read
+  internal_error     an unexpected failure during conversion or writing; nothing is
+                     printed about its cause
   output_exists      the --out path already exists; checked before any input is read
   output_too_large   the serialized output is more than MAX_OUTPUT_BYTES
   output_unwritable  the temp file cannot be written or moved onto the output path
@@ -151,3 +153,9 @@ def main(argv=None):
     except _Refusal as refusal:
         print(json.dumps({"error": refusal.code}, sort_keys=True))
         return refusal.exit_code
+    except Exception:
+        # Defence in depth: any other failure is a fixed code, never a
+        # traceback or an echo of input. _write_atomic has already removed
+        # its temp file and no output file exists.
+        print(json.dumps({"error": "internal_error"}, sort_keys=True))
+        return EXIT_REFUSED

@@ -29,6 +29,7 @@ except `no_spans` (exit 1). Bad arguments print `error: invalid arguments` (exit
 | `no_spans` | Zero spans kept (exit 1). |
 | `input_too_large` | Inputs total more than 16 MiB. |
 | `input_unreadable` | An input cannot be read. |
+| `internal_error` | Unexpected failure while converting or writing; no detail is printed. |
 | `output_exists` | `--out` already exists. |
 | `output_too_large` | Output is more than 16 MiB. |
 | `output_unwritable` | Temp file cannot be written or moved. |
@@ -44,7 +45,7 @@ All integers, printed on success:
 - `duplicate_lines`: byte-identical lines collapsed.
 - `events_ignored`: string events outside the five mapped hook events.
 - `inputs_not_carried`: lines with an `input` field (dropped).
-- `lines_unreadable`: not a JSON object, non-UUID `session_id`, bad timestamp, or a missing `tool_use_id` or `agent_id`.
+- `lines_unreadable`: not a JSON object, a non-string `event`, non-UUID `session_id`, bad timestamp, a `duration_ms` that is not a number from 0 to 1e10 (null or absent is fine), or a missing `tool_use_id` or `agent_id`.
 - `null_prompt_lines`: null `prompt_id`; joins turn `turn.id="0"`.
 - `parent_ambiguous`, `parent_inferred`, `parent_unmatched`: subagent parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
 - `role_fallbacks`: subagent role reduced to `subagent`.
