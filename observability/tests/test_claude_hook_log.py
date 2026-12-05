@@ -1075,6 +1075,27 @@ class BridgePin(Base):
                 self.assertLessEqual(set(s["attributes"]), bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS)
 
 
+class CapsMatchContract(unittest.TestCase):
+    """HOOKLOG-ZOO-3-10: converter caps copied by value must equal the contract's.
+
+    claude_hook_log imports nothing from agentscope_importer (SPEC §2), so the
+    caps are copies. This test, which may import the contract, fails if either
+    side moves alone. The converter's input cap (cli.MAX_TOTAL_BYTES, the total
+    size of the hook-log files read) has no counterpart in contract.py, which
+    bounds what is imported, not what is read, so it is not pinned here.
+    """
+
+    def test_max_spans_equals_contract_max_spans_per_import(self):
+        from agentscope_importer import contract
+        self.assertEqual(convert.MAX_SPANS, contract.MAX_SPANS_PER_IMPORT)
+
+    def test_max_output_bytes_equals_contract_max_bytes_per_import(self):
+        # The converter output is the snapshot that deliver_snapshot refuses
+        # above max_bytes_per_import (default MAX_BYTES_PER_IMPORT).
+        from agentscope_importer import contract
+        self.assertEqual(cli.MAX_OUTPUT_BYTES, contract.MAX_BYTES_PER_IMPORT)
+
+
 class CliRefusals(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
