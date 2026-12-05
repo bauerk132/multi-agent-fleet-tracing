@@ -687,25 +687,78 @@ class MalformedLines(unittest.TestCase):
                 self.assertEqual((spans, c["lines_unreadable"], c["events_ignored"]),
                                  ([], 1, 0))
 
-    def test_duration_out_of_range_is_unreadable(self):
-        huge = 10 ** 400
-        for dur in (1e308, 1.8e302, 1e11, 1e10 + 1, huge, -1, -0.5, -1e308,
-                    "5", True, False, [1], {"a": 1}):
+    BAD_DURATIONS = (1e308, 1.8e302, 1e11, 1e10 + 1, 10 ** 400, -1, -0.5, -1e308,
+                     "5", "10", True, False, [1], {"a": 1},
+                     float("nan"), float("inf"), float("-inf"))
+
+    def test_bad_duration_is_missing_not_unreadable(self):
+        """HOOKLOG-CON-2-1: a Post with no Pre and a bad duration is start-missing."""
+        for dur in self.BAD_DURATIONS:
             with self.subTest(duration_ms=dur):
                 post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
                             duration_ms=dur)
                 spans, c = run([post])
-                self.assertEqual((spans, c["lines_unreadable"]), ([], 1))
+                self.assertEqual(c["lines_unreadable"], 0)
+                self.assertEqual(c["durations_ignored"], 1)
+                tools = [s for s in spans if s["name"] == "tool.exec"]
+                self.assertEqual(len(tools), 1)
+                self.assertEqual(tools[0]["attributes"]["observation.completeness"],
+                                 "start-missing")
+                self.assertNotIn("startTimeUnixNano", tools[0])
+                self.assertEqual(tools[0]["endTimeUnixNano"], ns_of(2))
 
-    def test_unreadable_post_leaves_the_pre_as_end_missing(self):
-        pre = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_q")
+    def test_bad_duration_with_a_pre_starts_at_the_pre(self):
+        for dur in self.BAD_DURATIONS:
+            with self.subTest(duration_ms=dur):
+                pre = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_q")
+                post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
+                            duration_ms=dur)
+                for order in ([pre, post], [post, pre]):
+                    spans, c = run(order)
+                    self.assertEqual((c["lines_unreadable"], c["durations_ignored"]), (0, 1))
+                    span = tool(spans, A, "toolu_q")
+                    self.assertEqual(span["startTimeUnixNano"], ns_of(1))
+                    self.assertEqual(span["endTimeUnixNano"], ns_of(2))
+                    self.assertEqual(span["status"], "ok")
+                    self.assertNotIn("observation.completeness", span["attributes"])
+
+    def test_bad_duration_on_a_failure_line_keeps_the_error_status(self):
+        post = line("PostToolUseFailure", t(2), tool_name="Bash", tool_use_id="toolu_q",
+                    duration_ms=-1, is_interrupt=False)
+        spans, c = run([post])
+        self.assertEqual((c["lines_unreadable"], c["durations_ignored"]), (0, 1))
+        self.assertEqual(tool(spans, A, "toolu_q")["status"]["code"], 2)
+
+    def test_bad_duration_is_never_multiplied(self):
+        # 1e308 * 1e6 would overflow; the value is ignored before any arithmetic.
         post = line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_q",
                     duration_ms=1e308)
-        spans, c = run([pre, post])
-        self.assertEqual(c["lines_unreadable"], 1)
-        span = tool(spans, A, "toolu_q")
-        self.assertEqual(span["status"], "unknown")
-        self.assertEqual(span["attributes"]["observation.completeness"], "end-missing")
+        spans, c = run([post])
+        self.assertEqual(c["lines_unreadable"], 0)
+        self.assertEqual(len(spans), 2)
+
+    def test_null_and_absent_duration_are_not_counted_as_ignored(self):
+        for extra in ({}, {"duration_ms": None}, {"duration_ms": 0}, {"duration_ms": 1e10}):
+            with self.subTest(extra=extra):
+                _, c = run([line("PostToolUse", t(2), tool_name="Bash",
+                                 tool_use_id="toolu_q", **extra)])
+                self.assertEqual(c["durations_ignored"], 0)
+
+    def test_bad_duration_on_a_pre_line_is_counted_and_harmless(self):
+        spans, c = run([line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_q",
+                             duration_ms="x")])
+        self.assertEqual((c["lines_unreadable"], c["durations_ignored"]), (0, 1))
+        self.assertEqual(tool(spans, A, "toolu_q")["attributes"]["observation.completeness"],
+                         "end-missing")
+
+    def test_bad_duration_does_not_rescue_an_otherwise_bad_line(self):
+        for extra in ({"tool_use_id": None}, {"session": "nope"}):
+            with self.subTest(extra=extra):
+                kw = dict(tool_name="Bash", tool_use_id="toolu_q", duration_ms=-1)
+                kw.update(extra)
+                spans, c = run([line("PostToolUse", t(2), **kw)])
+                self.assertEqual((spans, c["lines_unreadable"], c["durations_ignored"]),
+                                 ([], 1, 0))
 
     def test_duration_bounds_are_inclusive_and_absent_is_fine(self):
         for dur in (0, 0.0, 1, 12.5, 1e10, 10 ** 10):
@@ -732,8 +785,10 @@ class MalformedLines(unittest.TestCase):
         bad_dur = line("PostToolUse", t(3), tool_name="Bash", tool_use_id="toolu_bd",
                        duration_ms=1e308)
         spans, c = run([bad_event, good, bad_dur])
-        self.assertEqual(c["lines_unreadable"], 2)
-        self.assertIn(sid(A, "tool", "toolu_ok"), {s["spanId"] for s in spans})
+        self.assertEqual((c["lines_unreadable"], c["durations_ignored"]), (1, 1))
+        ids = {s["spanId"] for s in spans}
+        self.assertIn(sid(A, "tool", "toolu_ok"), ids)
+        self.assertIn(sid(A, "tool", "toolu_bd"), ids)
 
 
 class Privacy(Base):
@@ -984,7 +1039,8 @@ class CliRefusals(unittest.TestCase):
                                     "--out", self.out])
         self.assertEqual((code, err), (0, ""))
         result = json.loads(out)
-        self.assertEqual(result["lines_unreadable"], 3)
+        self.assertEqual(result["lines_unreadable"], 2)
+        self.assertEqual(result["durations_ignored"], 1)
         self.assertEqual(result["spans_written"], 2)
         self.assertNotIn("Traceback", out + err)
 

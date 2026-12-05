@@ -21,7 +21,7 @@ from . import _vocab
 
 MAX_SPANS = 10_000
 MAX_NAME_CHARS = 128
-# duration_ms above this is not a duration (about 115 days); the line is unreadable.
+# duration_ms above this is not a duration (about 115 days); it is ignored.
 MAX_DURATION_MS = 1e10
 
 UUID_RE = re.compile(
@@ -58,6 +58,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 COUNTER_NAMES = (
     "conflicting_duplicates",
     "duplicate_lines",
+    "durations_ignored",
     "events_ignored",
     "inputs_not_carried",
     "lines_unreadable",
@@ -166,10 +167,11 @@ def _parse_line(raw):
             return None
         rec["tool_use_id"] = tuid
         rec["tool_name"] = obj.get("tool_name") if isinstance(obj.get("tool_name"), str) else None
+        # A bad duration_ms is treated as missing: the line stays readable and
+        # the value is never used (so it is never multiplied).
         dur = obj.get("duration_ms")
-        if dur is not None and not _duration_ok(dur):
-            return None
-        rec["duration_ms"] = dur
+        rec["duration_bad"] = dur is not None and not _duration_ok(dur)
+        rec["duration_ms"] = None if rec["duration_bad"] else dur
         rec["is_interrupt"] = obj.get("is_interrupt") is True
         sub = None
         inp = obj.get("input")
@@ -401,6 +403,8 @@ def convert_lines(lines, session=None):
             counters["null_prompt_lines"] += 1
         if rec["has_input"]:
             counters["inputs_not_carried"] += 1
+        if rec.get("duration_bad"):
+            counters["durations_ignored"] += 1
         by_session.setdefault(rec["sid"], []).append(rec)
 
     spans = []

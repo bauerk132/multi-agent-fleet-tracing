@@ -43,9 +43,10 @@ All integers, printed on success:
 
 - `conflicting_duplicates`: extra differing Pre, Post, Start or Stop lines; the earliest is kept.
 - `duplicate_lines`: byte-identical lines collapsed.
+- `durations_ignored`: a `duration_ms` that is not a number from 0 to 1e10 (negative, string, bool, list, dict, NaN, infinity, too big). The line stays readable and the Post is handled as if `duration_ms` were absent: the span starts at the Pre, or has `start-missing` with no Pre. `null` or absent is not counted.
 - `events_ignored`: string events outside the five mapped hook events.
 - `inputs_not_carried`: lines with an `input` field (dropped).
-- `lines_unreadable`: not a JSON object, a non-string `event`, non-UUID `session_id`, bad timestamp, a `duration_ms` that is not a number from 0 to 1e10 (null or absent is fine), or a missing `tool_use_id` or `agent_id`.
+- `lines_unreadable`: not a JSON object, a non-string `event`, non-UUID `session_id`, bad timestamp, or a missing `tool_use_id` or `agent_id`.
 - `null_prompt_lines`: null `prompt_id`; joins turn `turn.id="0"`.
 - `parent_ambiguous`, `parent_inferred`, `parent_unmatched`: subagent parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
 - `role_fallbacks`: subagent role reduced to `subagent`.
