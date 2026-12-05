@@ -1016,5 +1016,212 @@ class CliRefusals(unittest.TestCase):
         self.assertNotIn("CANARY", out + err)
 
 
+# ---- HOOKLOG-SEC-1-4 / F-2: conversion time is linear-ish, output unchanged -------
+
+STRESS = os.path.join(HERE, "fixtures", "claude_hook_log_stress.jsonl")
+GOLDEN_BOTH = os.path.join(HERE, "fixtures", "claude_hook_log_expected_both.json")
+GOLDEN_STRESS = os.path.join(HERE, "fixtures", "claude_hook_log_expected_stress.json")
+
+
+def naive_match(starts, agent_calls, window_s=10.0, jitter_s=1.0):
+    """The pre-F-2 O(starts x calls) matcher, copied from c722cf1 as an oracle."""
+    candidates_for_start = {}
+    starts_for_call = {call["tool_use_id"]: [] for call in agent_calls}
+    for s in starts:
+        found = []
+        for p in agent_calls:
+            if p.get("agent_id") is not None and p["agent_id"] == s["agent_id"]:
+                continue
+            if p["ts"] > s["ts"] + jitter_s or s["ts"] - p["ts"] > window_s:
+                continue
+            wanted = p.get("subagent_type") or "general-purpose"
+            if wanted != s["agent_type"]:
+                continue
+            found.append(p["tool_use_id"])
+        candidates_for_start[s["agent_id"]] = found
+        for tuid in found:
+            starts_for_call[tuid].append(s["agent_id"])
+    result = {}
+    for s in starts:
+        aid = s["agent_id"]
+        cands = candidates_for_start[aid]
+        if len(cands) == 1 and len(starts_for_call[cands[0]]) == 1:
+            result[aid] = (cands[0], "parent-inferred")
+        elif cands:
+            result[aid] = (None, "parent-ambiguous")
+        else:
+            result[aid] = (None, "parent-unmatched")
+    return result
+
+
+class ByteIdenticalOutput(unittest.TestCase):
+    """The F-2 rewrite must not change a single output byte.
+
+    The expected files were generated from c722cf1 (before the rewrite) on
+    synthetic input only. The stress fixture is a seeded random log with
+    nested Agent calls, parallel launches, window-edge Starts and trailing
+    Stops across three sessions.
+    """
+
+    def expect(self, files, golden):
+        spans, _ = run(read_lines(*files))
+        with open(golden, "rb") as handle:
+            self.assertEqual(convert.serialize(spans), handle.read())
+
+    def test_both_synthetic_fixtures_match_pre_change_bytes(self):
+        self.expect([FIX1, FIX2], GOLDEN_BOTH)
+
+    def test_stress_fixture_matches_pre_change_bytes(self):
+        self.expect([STRESS], GOLDEN_STRESS)
+
+    def test_stress_fixture_exercises_every_parent_outcome(self):
+        _, c = run(read_lines(STRESS))
+        for key in ("parent_inferred", "parent_ambiguous", "parent_unmatched",
+                    "trailing_stops"):
+            self.assertGreater(c[key], 0, key)
+
+    def test_stress_fixture_is_order_independent(self):
+        lines = read_lines(STRESS)
+        random.Random(5).shuffle(lines)
+        spans, _ = run(lines)
+        with open(GOLDEN_STRESS, "rb") as handle:
+            self.assertEqual(convert.serialize(spans), handle.read())
+
+
+class MatcherAgainstNaiveOracle(unittest.TestCase):
+    def test_random_cases_agree_with_the_naive_matcher(self):
+        rng = random.Random(77)
+        types = ["Explore", "Plan", "general-purpose"]
+        agents = ["m%d" % i for i in range(6)]
+        for trial in range(600):
+            starts = [{"agent_id": "s%d" % i, "agent_type": rng.choice(types),
+                       "ts": 100.0 + rng.randrange(0, 60) * 0.5}
+                      for i in range(rng.randint(0, 10))]
+            # Start agents may also be call makers (nested launches).
+            callers = agents + [s["agent_id"] for s in starts] + [None, None, None]
+            calls = [{"tool_use_id": "t%d" % i,
+                      "subagent_type": rng.choice(types + [None, ""]),
+                      "ts": 100.0 + rng.randrange(0, 60) * 0.5,
+                      "agent_id": rng.choice(callers)}
+                     for i in range(rng.randint(0, 14))]
+            want = naive_match(starts, calls)
+            self.assertEqual(convert.match_subagent_parents(starts, calls), want,
+                             (trial, starts, calls))
+
+    def test_inclusive_edges_on_the_float_grid_agree(self):
+        for base in (100.0, 1796425800.123, 0.1):
+            for delta in (-1e-6, 0.0, 1e-6):
+                for offset in (1.0, -10.0):  # jitter edge, window edge
+                    s = {"agent_id": "a", "agent_type": "Explore", "ts": base}
+                    c = {"tool_use_id": "t", "subagent_type": "Explore",
+                         "ts": base + offset + delta}
+                    self.assertEqual(convert.match_subagent_parents([s], [c]),
+                                     naive_match([s], [c]), (base, delta, offset))
+
+
+def naive_withdraw(matches, call_caller):
+    """The pre-F-2 per-agent walk, copied from c722cf1 as an oracle."""
+    inferred = {aid: tuid for aid, (tuid, label) in matches.items()
+                if label == "parent-inferred"}
+    result = dict(matches)
+    for aid, tuid in inferred.items():
+        seen = set()
+        caller = call_caller.get(tuid)
+        while caller is not None:
+            if caller == aid or caller in seen:
+                result[aid] = (None, "parent-unmatched")
+                break
+            seen.add(caller)
+            caller = call_caller.get(inferred.get(caller))
+    return result
+
+
+class WithdrawAgainstNaiveOracle(unittest.TestCase):
+    def test_random_graphs_agree_with_the_naive_walk(self):
+        rng = random.Random(11)
+        for trial in range(1500):
+            agents = ["a%d" % i for i in range(rng.randint(1, 9))]
+            calls = {}
+            matches = {}
+            for i, aid in enumerate(agents):
+                kind = rng.choice(["inferred", "inferred", "inferred", "ambiguous", "unmatched"])
+                if kind == "inferred":
+                    tuid = "t%d" % i
+                    calls[tuid] = rng.choice(agents + [None, None])
+                    matches[aid] = (tuid, "parent-inferred")
+                elif kind == "ambiguous":
+                    matches[aid] = (None, "parent-ambiguous")
+                else:
+                    matches[aid] = (None, "parent-unmatched")
+            self.assertEqual(convert.withdraw_cyclic_parents(matches, calls),
+                             naive_withdraw(matches, calls), (trial, matches, calls))
+
+
+class LargeInputTime(unittest.TestCase):
+    """HOOKLOG-SEC-1-4 / F-2: 16,000 crafted lines were 38 s before the fix.
+
+    The bound is generous (10 s): it only has to fail on quadratic work.
+    """
+
+    LIMIT_S = 10.0
+
+    def timed(self, lines):
+        import time
+        started = time.perf_counter()
+        try:
+            run(lines)
+        except convert.ConvertError as exc:
+            self.assertEqual(exc.code, "too_many_spans")
+        return time.perf_counter() - started
+
+    def test_16000_lines_distinct_agent_and_agent_call_per_line(self):
+        lines = [
+            line("PreToolUse", t(0), tool_name="Agent", tool_use_id="toolu_%05d" % i,
+                 scope="subagent", agent_id="agent-%05d" % i, agent_type="X",
+                 input={"subagent_type": "Explore"})
+            for i in range(16_000)]
+        elapsed = self.timed(lines)
+        self.assertLess(elapsed, self.LIMIT_S, elapsed)
+
+    def test_16000_lines_of_starts_and_calls_with_one_second_spacing(self):
+        lines = []
+        for i in range(8_000):
+            ts = "2026-12-04T%02d:%02d:%02d.000+00:00" % (i // 3600, i // 60 % 60, i % 60)
+            lines.append(line("PreToolUse", ts, tool_name="Agent",
+                              tool_use_id="toolu_%05d" % i,
+                              input={"subagent_type": "Explore"}))
+            lines.append(line("SubagentStart", ts, scope="subagent",
+                              agent_id="agent-%05d" % i, agent_type="Explore"))
+        elapsed = self.timed(lines)
+        self.assertLess(elapsed, self.LIMIT_S, elapsed)
+
+    def test_16000_lines_of_starts_and_calls_all_at_one_instant(self):
+        # Every Start matches every call: all ambiguous, and no pair list may be built.
+        lines = []
+        for i in range(8_000):
+            lines.append(line("PreToolUse", t(0), tool_name="Agent",
+                              tool_use_id="toolu_%05d" % i,
+                              input={"subagent_type": "Explore"}))
+            lines.append(line("SubagentStart", t(0), scope="subagent",
+                              agent_id="agent-%05d" % i, agent_type="Explore"))
+        elapsed = self.timed(lines)
+        self.assertLess(elapsed, self.LIMIT_S, elapsed)
+
+
+    def test_16000_lines_nested_one_agent_per_call_chain(self):
+        # Agent k's call launches agent k+1 (distinct types, so one-to-one):
+        # the longest inferred chain the line cap allows.
+        lines = []
+        for k in range(8_000):
+            ts = "2026-12-04T%02d:%02d:%02d.000+00:00" % (k // 3600, k // 60 % 60, k % 60)
+            kw = dict(scope="subagent", agent_id="ag%d" % (k - 1), agent_type="x") if k else {}
+            lines.append(line("PreToolUse", ts, tool_name="Agent", tool_use_id="tu%d" % k,
+                              input={"subagent_type": "T%d" % k}, **kw))
+            lines.append(line("SubagentStart", ts, scope="subagent", agent_id="ag%d" % k,
+                              agent_type="T%d" % k))
+        elapsed = self.timed(lines)
+        self.assertLess(elapsed, self.LIMIT_S, elapsed)
+
+
 if __name__ == "__main__":
     unittest.main()

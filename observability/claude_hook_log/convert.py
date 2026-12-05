@@ -182,31 +182,110 @@ def _parse_line(raw):
     return rec
 
 
+def _first_index(count, predicate):
+    """First index in range(count) where predicate is true, or count.
+
+    predicate must be monotone: false for a run of indexes, then true.
+    """
+    low, high = 0, count
+    while low < high:
+        mid = (low + high) // 2
+        if predicate(mid):
+            high = mid
+        else:
+            low = mid + 1
+    return low
+
+
+def _calls_in_window(call_ts, s_ts, window_s, jitter_s):
+    """Slice [lo, hi) of the sorted call times a Start at s_ts can match.
+
+    Same two float tests as SPEC §4, both inclusive: a call is out when
+    ts > s_ts + jitter_s or s_ts - ts > window_s.
+    """
+    hi = _first_index(len(call_ts), lambda i: call_ts[i] > s_ts + jitter_s)
+    lo = _first_index(hi, lambda i: not (s_ts - call_ts[i] > window_s))
+    return lo, hi
+
+
+def _starts_in_window(start_ts, c_ts, window_s, jitter_s):
+    """Slice [lo, hi) of the sorted Start times that can match a call at c_ts."""
+    lo = _first_index(len(start_ts), lambda i: not (c_ts > start_ts[i] + jitter_s))
+    hi = _first_index(len(start_ts), lambda i: start_ts[i] - c_ts > window_s)
+    return lo, hi
+
+
 def match_subagent_parents(starts, agent_calls, window_s=10.0, jitter_s=1.0):
     """Infer which Agent tool call launched each SubagentStart (SPEC §4).
 
     starts: list of {agent_id, agent_type, ts}. agent_calls: list of
     {tool_use_id, subagent_type (str or None), ts, agent_id (optional: the
     agent that made the call, None for the main agent)}. ts is float seconds.
+    agent_id values of starts and tool_use_id values of calls are unique.
     A call made by agent X is never a candidate for X's own Start.
     Returns {agent_id: (tool_use_id_or_None, label)}.
+
+    Calls are grouped by the subagent type they ask for and sorted by time,
+    so each Start finds its window by binary search. Only the number of
+    candidates matters (none, one, several), so candidates are counted, not
+    listed: the work stays near n log n even when every call matches every
+    Start.
     """
-    candidates_for_start = {}
-    starts_for_call = {call["tool_use_id"]: [] for call in agent_calls}
+    calls_by_type = {}
+    for p in agent_calls:
+        calls_by_type.setdefault(p.get("subagent_type") or "general-purpose", []).append(p)
+    sorted_calls = {}
+    own_ts = {}  # (type, agent making the call) -> sorted call times
+    for wanted, group in calls_by_type.items():
+        group.sort(key=lambda p: p["ts"])
+        sorted_calls[wanted] = (group, [p["ts"] for p in group])
+        for p in group:
+            if p.get("agent_id") is not None:
+                own_ts.setdefault((wanted, p["agent_id"]), []).append(p["ts"])
+    starts_by_type = {}
     for s in starts:
-        found = []
-        for p in agent_calls:
-            if p.get("agent_id") is not None and p["agent_id"] == s["agent_id"]:
-                continue
-            if p["ts"] > s["ts"] + jitter_s or s["ts"] - p["ts"] > window_s:
-                continue
+        starts_by_type.setdefault(s["agent_type"], []).append(s)
+    sorted_starts = {}
+    for typ, group in starts_by_type.items():
+        group.sort(key=lambda s: s["ts"])
+        sorted_starts[typ] = [s["ts"] for s in group]
+    start_by_agent = {s["agent_id"]: s for s in starts}
+
+    cand_count = {}
+    only_call = {}
+    for s in starts:
+        aid = s["agent_id"]
+        group, call_ts = sorted_calls.get(s["agent_type"], ((), ()))
+        lo, hi = _calls_in_window(call_ts, s["ts"], window_s, jitter_s)
+        own = own_ts.get((s["agent_type"], aid), ())
+        own_lo, own_hi = _calls_in_window(own, s["ts"], window_s, jitter_s)
+        count = (hi - lo) - (own_hi - own_lo)
+        cand_count[aid] = count
+        if count == 1:
+            # The range holds this agent's own calls plus the one candidate.
+            for p in group[lo:hi]:
+                if p.get("agent_id") is None or p["agent_id"] != aid:
+                    only_call[aid] = p["tool_use_id"]
+                    break
+
+    calls_by_id = {p["tool_use_id"]: p for p in agent_calls}
+    starts_for_call = {}
+
+    def starts_matching(tuid):
+        if tuid not in starts_for_call:
+            p = calls_by_id[tuid]
             wanted = p.get("subagent_type") or "general-purpose"
-            if wanted != s["agent_type"]:
-                continue
-            found.append(p["tool_use_id"])
-        candidates_for_start[s["agent_id"]] = found
-        for tuid in found:
-            starts_for_call[tuid].append(s["agent_id"])
+            start_ts = sorted_starts.get(wanted, ())
+            lo, hi = _starts_in_window(start_ts, p["ts"], window_s, jitter_s)
+            count = hi - lo
+            maker = start_by_agent.get(p.get("agent_id")) if p.get("agent_id") is not None                 else None
+            if maker is not None and maker["agent_type"] == wanted:
+                # The caller's own Start is not a candidate for this call.
+                m_lo, m_hi = _starts_in_window([maker["ts"]], p["ts"], window_s, jitter_s)
+                count -= m_hi - m_lo
+            starts_for_call[tuid] = count
+        return starts_for_call[tuid]
+
     result = {}
     # --- decision block start ---
     # A parent is inferred only when the match is one-to-one in both
@@ -214,10 +293,9 @@ def match_subagent_parents(starts, agent_calls, window_s=10.0, jitter_s=1.0):
     # other candidate Start. Anything else is never guessed (R-01).
     for s in starts:
         aid = s["agent_id"]
-        cands = candidates_for_start[aid]
-        if len(cands) == 1 and len(starts_for_call[cands[0]]) == 1:
-            result[aid] = (cands[0], "parent-inferred")
-        elif cands:
+        if cand_count[aid] == 1 and starts_matching(only_call[aid]) == 1:
+            result[aid] = (only_call[aid], "parent-inferred")
+        elif cand_count[aid]:
             result[aid] = (None, "parent-ambiguous")
         else:
             result[aid] = (None, "parent-unmatched")
@@ -239,15 +317,32 @@ def withdraw_cyclic_parents(matches, call_caller):
     inferred = {aid: tuid for aid, (tuid, label) in matches.items()
                 if label == "parent-inferred"}
     result = dict(matches)
-    for aid, tuid in inferred.items():
-        seen = set()
-        caller = call_caller.get(tuid)
-        while caller is not None:
-            if caller == aid or caller in seen:
-                result[aid] = (None, "parent-unmatched")
-                break
-            seen.add(caller)
-            caller = call_caller.get(inferred.get(caller))
+    # Each agent has one next agent: the caller of its inferred call. An edge
+    # is withdrawn when that chain never ends (it returns to the agent or
+    # enters a loop). Every chain is walked once and the verdict is shared by
+    # every agent on it, so a long chain costs one pass, not one pass per agent.
+    looping = {}
+    for aid in inferred:
+        path = []
+        on_path = set()
+        node = aid
+        while True:
+            if node is None:
+                verdict = False
+            elif node in looping:
+                verdict = looping[node]
+            elif node in on_path:
+                verdict = True
+            else:
+                on_path.add(node)
+                path.append(node)
+                node = call_caller.get(inferred.get(node))
+                continue
+            break
+        for visited in path:
+            looping[visited] = verdict
+        if looping[aid]:
+            result[aid] = (None, "parent-unmatched")
     return result
 
 
@@ -348,12 +443,17 @@ def _convert_session(sid, records, counters):
 
     # ---- agents ------------------------------------------------------
     tool_agent_ids = {t["agent_id"] for t in tools.values() if t["agent_id"]}
+    # Each agent's earliest tool by (first_ts, tool_use_id), found in one pass.
+    first_tool = {}
+    for tuid, tl in tools.items():
+        if tl["agent_id"]:
+            key = (tl["first_ts"], tuid)
+            if tl["agent_id"] not in first_tool or key < first_tool[tl["agent_id"]]:
+                first_tool[tl["agent_id"]] = key
     agents = {}
     for aid in set(start) | set(stop) | tool_agent_ids:
         s, e = start.get(aid), stop.get(aid)
-        own_tools = sorted(
-            (t["first_ts"], tuid) for tuid, t in tools.items() if t["agent_id"] == aid
-        )
+        own_first = first_tool.get(aid)
         agent = {"start": s, "stop": e, "labels": set(), "role": "subagent"}
         if s is not None:
             atype = s["agent_type"]
@@ -372,8 +472,8 @@ def _convert_session(sid, records, counters):
             agent["labels"].add("start-missing")
             if e is not None:
                 counters["trailing_stops"] += 1
-            if own_tools:
-                agent["turn"] = tools[own_tools[0][1]]["turn"]
+            if own_first is not None:
+                agent["turn"] = tools[own_first[1]]["turn"]
             else:
                 agent["turn"] = e["prompt_id"]
             agent["end_ns"] = e["ts_ns"] if e else None
