@@ -302,8 +302,10 @@ becomes one AgentScope run.
 **Live gate rules.** The bridge accepts an array whose spans carry
 `observation.source = "hook-log"` only when all of these hold:
 
-- The producer is `claude-code`. No other producer is accepted for
-  this source.
+- The producer is `claude-code`. In live delivery no other producer is
+  accepted for this source: a snapshot in which any span carries
+  `observation.source = "hook-log"` is refused under any other producer
+  before any ledger write or upload, and the message names no value.
 - Every span name is `agent.run` or `tool.exec`. Nothing else.
 - Every attribute key is one of these nine: `agent.name`, `agent.role`,
   `session.id`, `turn.id`, `observation.source`,

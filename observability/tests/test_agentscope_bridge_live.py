@@ -851,6 +851,65 @@ class LiveHookLogBridgeTests(unittest.TestCase):
         self.assertEqual(result["mode"], "live")
         self.assertEqual(ledger.counts(self.conn)["imports"], 1)
 
+    def assert_copilot_refused(self, raw):
+        with patch.object(bridge, "_deliver_document") as send,                 patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(
+                    self.conn, raw, "copilot",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        return str(caught.exception)
+
+    def test_hook_log_refused_for_copilot_producer_live(self):
+        text = self.assert_copilot_refused(hook_log_raw())
+        self.assertIn("producer claude-code", text)
+
+    def test_hook_log_span_among_others_refused_for_copilot_live(self):
+        canary = "CANARY-VAL-6c2d"
+        for position in (0, 1, -1):
+            with self.subTest(position=position):
+                spans = hook_log_spans()
+                for span in spans:
+                    span["attributes"]["observation.source"] = canary
+                spans[position]["attributes"]["observation.source"] = "hook-log"
+                text = self.assert_copilot_refused(hook_log_raw(spans))
+                self.assertNotIn(canary, text)
+
+    def test_hook_log_jsonl_refused_for_copilot_live(self):
+        raw = b"\n".join(
+            json.dumps(span, sort_keys=True).encode("utf-8") for span in hook_log_spans()
+        )
+        self.assert_copilot_refused(raw)
+
+    def test_hook_log_otlp_attribute_refused_for_copilot_live(self):
+        spans = []
+        for span in hook_log_spans():
+            attrs = [{"key": k, "value": {"stringValue": v}}
+                     for k, v in span["attributes"].items()]
+            spans.append({"traceId": span["traceId"], "spanId": span["spanId"],
+                          "name": span["name"], "attributes": attrs})
+        payload = {"resourceSpans": [{"resource": {"attributes": []},
+                                      "scopeSpans": [{"spans": spans}]}]}
+        self.assert_copilot_refused(json.dumps(payload).encode("utf-8"))
+
+    def test_copilot_live_without_hook_log_source_is_not_refused_by_the_gate(self):
+        # Copilot snapshots that carry no hook-log span keep working as before.
+        spans = hook_log_spans()
+        for span in spans:
+            span["attributes"]["observation.source"] = "otel-export"
+        with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
+            try:
+                deliver_snapshot(
+                    self.conn, hook_log_raw(spans), "copilot",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+            except BridgeError as exc:
+                self.assertNotIn("producer claude-code", str(exc))
+        self.assertLessEqual(send.call_count, 1)
+
     def test_hook_log_llm_call_refused(self):
         spans = hook_log_spans()
         spans[1]["name"] = "llm.call"

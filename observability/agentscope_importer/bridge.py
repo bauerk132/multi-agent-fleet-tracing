@@ -1913,6 +1913,45 @@ def _check_live_claude_code_spans(source_kind, parsed):
             raise BridgeError("live Claude Code span carries an attribute the adapter never emits")
 
 
+def _carries_hook_log_source(raw):
+    """True if any span in the raw snapshot carries observation.source "hook-log".
+
+    Looks at the snapshot as delivered, before any live Copilot normalization
+    can rename or drop attributes. Understands a JSON document (array,
+    OTLP or canonical) and JSONL; flat attribute maps and OTLP key/value
+    entries both count. Never raises on malformed input: such input is left
+    to the normal parse, which refuses it.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    documents = []
+    try:
+        documents.append(json.loads(text))
+    except (ValueError, RecursionError):
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                documents.append(json.loads(line))
+            except (ValueError, RecursionError):
+                continue
+    pending = list(documents)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            if node.get("observation.source") == "hook-log":
+                return True
+            if node.get("key") == "observation.source" and isinstance(node.get("value"), dict)                     and "hook-log" in node["value"].values():
+                return True
+            pending.extend(node.values())
+    return False
+
+
 def _carries_synthetic_marker(document):
     """True if a canonical document carries a "synthetic" key in any attribute map.
 
@@ -1945,7 +1984,9 @@ def deliver_snapshot(conn, raw, producer, server, token, settings=None, *, synth
     the requested producer. Live delivery never accepts a synthetic-only
     acknowledgment. Both acknowledgments must be exact booleans (True or
     False); anything else is refused before any import or delivery.
-    Live delivery also refuses, before any import, a snapshot with a
+    Live delivery also refuses, before any import, a snapshot in which any
+    span carries observation.source "hook-log" unless the producer is
+    "claude-code". Live delivery also refuses, before any import, a snapshot with a
     duplicate span id or a parent cycle. Live Claude Code delivery also
     refuses any span field, span name or attribute key the converter for
     its observation.source never emits, and live delivery of either producer refuses any document
@@ -1972,6 +2013,8 @@ def deliver_snapshot(conn, raw, producer, server, token, settings=None, *, synth
         raise BridgeError("AgentScope token is missing or malformed", "authentication_failed")
     settings = settings or ImportSettings()
     try:
+        if live and producer != "claude-code" and _carries_hook_log_source(raw):
+            raise BridgeError("hook-log spans are accepted only with producer claude-code")
         source_kind, parsed, documents, normalization = _parse_source_snapshot(
             raw, producer, live=live and producer == "copilot", strict=live
         )

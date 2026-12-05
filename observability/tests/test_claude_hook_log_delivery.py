@@ -20,6 +20,7 @@ import sys
 import threading
 import unittest
 import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -184,6 +185,39 @@ class HookLogRedelivery(unittest.TestCase):
         self.assertEqual(len(second["deliveries"]), len(raws))
         for item in second["deliveries"]:
             self.assertIs(item["already_imported"], True)
+
+
+class HookLogProducerGate(unittest.TestCase):
+    """HOOKLOG-SEC-1-2: converter output is accepted live only as claude-code."""
+
+    def setUp(self):
+        self.conn = ledger.open_ledger(":memory:")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_converter_output_refused_live_under_copilot_before_any_upload(self):
+        raw = converter_snapshot()
+        with mock.patch.object(bridge, "_deliver_document") as send,                 mock.patch.object(bridge, "import_bytes",
+                                  wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(bridge.BridgeError) as caught:
+                bridge.deliver_snapshot(
+                    self.conn, raw, "copilot", "http://127.0.0.1:1", TOKEN, live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        self.assertIn("producer claude-code", str(caught.exception))
+
+    def test_converter_output_still_delivered_live_under_claude_code(self):
+        raw = converter_snapshot()
+        raws = [canonical_bytes(doc) for doc in canonical_documents(raw)]
+        with _Stub(raws) as stub:
+            result = bridge.deliver_snapshot(
+                self.conn, raw, "claude-code", stub.url, TOKEN, live=True,
+            )
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(len(result["deliveries"]), len(raws))
 
 
 class HookLogRealImport(unittest.TestCase):

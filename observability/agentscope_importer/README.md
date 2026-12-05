@@ -101,7 +101,7 @@ python -m agentscope_importer deliver <out.json> --live --producer claude-code -
 ```
 
 `--producer claude-code` is required for this source; the live gate refuses
-hook-log spans under any other producer. See `CONTRACT.md` §9 for the gate
+hook-log spans under any other producer, before any import or upload. See `CONTRACT.md` §9 for the gate
 rules, the span mapping and the known gaps.
 
 The endpoint must be plain HTTP on an explicit literal loopback IP
