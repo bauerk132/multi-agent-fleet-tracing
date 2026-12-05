@@ -107,10 +107,11 @@ rules, the span mapping and the known gaps.
 The endpoint must be plain HTTP on an explicit literal loopback IP
 (`127.0.0.0/8` or `::1`). DNS names, environment proxies, and redirects are
 refused. Supply the one-launch token through `AGENTSCOPE_TOKEN` or the hidden
-interactive prompt; there is no token flag. Delivery requires the explicit
-`--synthetic-only` flag acknowledging the snapshot is synthetic test data;
-without it the command refuses before prompting for a token, and the bridge
-itself refuses any delivery without explicit acknowledgment. Use a dedicated
+interactive prompt; there is no token flag. Delivery requires exactly one of
+`--synthetic-only` (the snapshot is synthetic test data) or `--live` (the
+snapshot is a real Copilot or Claude Code observation); without one, or with
+both, the command refuses before prompting for a token, and the bridge itself
+refuses any delivery without explicit acknowledgment. Use a dedicated
 `--data-dir` for isolated synthetic runs.
 
 The bridge checks the POST and persisted ImportReports, RunDetail status,
