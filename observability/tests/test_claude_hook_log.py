@@ -597,6 +597,25 @@ class Privacy(Base):
                 bridge.validate_artifact(doc, canonical_bytes(doc))
 
 
+class BridgePin(Base):
+    """Pins the converter vocabulary to the bridge's live hook-log gate.
+
+    Equality, not subset: _vocab.SPAN_NAMES and _vocab.OUTPUT_ATTRIBUTE_KEYS
+    are the exact names and keys the converter can emit, and the gate
+    (bridge.LIVE_HOOK_LOG_*) must accept exactly that set. A subset would let
+    the gate accept names the converter never emits; a converter addition the
+    gate lacks would be refused live. Either drift fails here, not silently.
+    """
+
+    def test_vocab_pinned_to_live_hook_log_gate(self):
+        self.assertEqual(_vocab.SPAN_NAMES, bridge.LIVE_HOOK_LOG_SPAN_NAMES)
+        self.assertEqual(_vocab.OUTPUT_ATTRIBUTE_KEYS, bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS)
+        for s in self.spans:
+            with self.subTest(name=s["name"]):
+                self.assertIn(s["name"], bridge.LIVE_HOOK_LOG_SPAN_NAMES)
+                self.assertLessEqual(set(s["attributes"]), bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS)
+
+
 class CliRefusals(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
