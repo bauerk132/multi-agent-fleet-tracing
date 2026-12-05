@@ -1,12 +1,12 @@
 # HOOKLOG review packet: G3, round 4
 
-Written by Claude Code (Opus 5.5, coordinator), 2026-12-04, for Antigravity.
-The lead reads all of this; each lens worker gets this packet, its own lens
-brief, the reviewer rules and the checks file, and nothing else.
+Written by Claude Code (Opus 5.5, coordinator), 2026-12-04, for the review
+lead (OpenCode). The lead reads all of this; each lens worker gets this packet,
+its own lens brief, the reviewer rules and the checks file, and nothing else.
 
-## How to run this round (Antigravity lead)
+## How to run this round (review lead)
 
-- Use your teamwork skill. Start **one fresh worker per lens** (six: CON, SEC, HON, APP, TST, ZOO); each may start as many subagents as it wants. Do not reuse earlier workers.
+- Start **one fresh worker per lens** (six: CON, SEC, HON, APP, TST, ZOO), each in its own fresh context: in OpenCode, one `subagent` call per lens with the built-in `general` agent; run them in parallel where the harness allows. A worker may start its own subagents only if the harness allows it. Do not reuse earlier workers.
 - **Blindness:** no worker reads another lens's report, any earlier round's reports (including `reviews/claude-hook-log/r2/` and `r3/`), or a builder done note before its own report is written.
 - The lead does not review, pass findings between workers, or change severities. It writes the round summary.
 - If a worker stops without a report, retry it once with a fresh worker before writing the summary.
@@ -23,7 +23,7 @@ brief, the reviewer rules and the checks file, and nothing else.
 - **Builder:** Claude Code subagents (Sonnet 5.5, Haiku 5.5) and the coordinator (Opus 5.5)
 - **Checks file:** `docs/coordination/handoffs/HOOKLOG-r4-checks.md`. No worker re-runs the full suite.
 - **Dependencies:** stdlib only. Real AgentScope tests: `AGENTSCOPE_SRC=C:/Users/kbaue/Claude Code/agentscope` (read only). Server: `C:\Users\kbaue\Claude Code\agentscope\backend\.venv\Scripts\agentscope.exe serve --data-dir <dir in your copy> --port <your own port>` with `PYTHONUNBUFFERED=1`; its first stdout line carries `#token=<token>`; pass the token only via `AGENTSCOPE_TOKEN`, never print it. Install nothing.
-- **Independence:** `other vendor`. Each report names the model the harness actually used.
+- **Independence:** label each report from the model the harness actually used, and name that model: `other vendor` for a non-Anthropic model (for example Kimi or GLM), `same vendor, different model` for a Claude model.
 
 ## What changed (facts)
 
