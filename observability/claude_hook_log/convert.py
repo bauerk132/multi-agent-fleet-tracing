@@ -186,7 +186,9 @@ def match_subagent_parents(starts, agent_calls, window_s=10.0, jitter_s=1.0):
     """Infer which Agent tool call launched each SubagentStart (SPEC §4).
 
     starts: list of {agent_id, agent_type, ts}. agent_calls: list of
-    {tool_use_id, subagent_type (str or None), ts}. ts is float seconds.
+    {tool_use_id, subagent_type (str or None), ts, agent_id (optional: the
+    agent that made the call, None for the main agent)}. ts is float seconds.
+    A call made by agent X is never a candidate for X's own Start.
     Returns {agent_id: (tool_use_id_or_None, label)}.
     """
     candidates_for_start = {}
@@ -194,6 +196,8 @@ def match_subagent_parents(starts, agent_calls, window_s=10.0, jitter_s=1.0):
     for s in starts:
         found = []
         for p in agent_calls:
+            if p.get("agent_id") is not None and p["agent_id"] == s["agent_id"]:
+                continue
             if p["ts"] > s["ts"] + jitter_s or s["ts"] - p["ts"] > window_s:
                 continue
             wanted = p.get("subagent_type") or "general-purpose"
@@ -218,6 +222,32 @@ def match_subagent_parents(starts, agent_calls, window_s=10.0, jitter_s=1.0):
         else:
             result[aid] = (None, "parent-unmatched")
     # --- decision block end ---
+    return result
+
+
+def withdraw_cyclic_parents(matches, call_caller):
+    """Withdraw inferred parent edges that lead back to their own subagent.
+
+    matches: {agent_id: (tool_use_id_or_None, label)} from match_subagent_parents.
+    call_caller: {tool_use_id: agent_id of the agent that made the call, or None}.
+    An inferred edge is walked up the caller chain (the call's caller, that
+    caller's own inferred parent call, and so on, at any depth). If the walk
+    reaches the subagent itself, or loops, the edge is withdrawn:
+    (None, "parent-unmatched"). Every walk uses the edges as first inferred,
+    so every subagent on a loop is withdrawn. Returns the new dict.
+    """
+    inferred = {aid: tuid for aid, (tuid, label) in matches.items()
+                if label == "parent-inferred"}
+    result = dict(matches)
+    for aid, tuid in inferred.items():
+        seen = set()
+        caller = call_caller.get(tuid)
+        while caller is not None:
+            if caller == aid or caller in seen:
+                result[aid] = (None, "parent-unmatched")
+                break
+            seen.add(caller)
+            caller = call_caller.get(inferred.get(caller))
     return result
 
 
@@ -356,7 +386,7 @@ def _convert_session(sid, records, counters):
     # ---- parent edges for agents that have a Start -----------------------
     calls = [
         {"tool_use_id": tuid, "subagent_type": t["pre"]["input_subagent_type"],
-         "ts": t["pre"]["ts_ns"] / 1e9}
+         "ts": t["pre"]["ts_ns"] / 1e9, "agent_id": t["agent_id"]}
         for tuid, t in sorted(tools.items())
         if t["pre"] is not None and t["pre"]["tool_name"] == "Agent"
     ]
@@ -366,6 +396,8 @@ def _convert_session(sid, records, counters):
         for aid, a in sorted(agents.items()) if a["start"] is not None
     ]
     matches = match_subagent_parents(start_list, calls)
+    matches = withdraw_cyclic_parents(
+        matches, {call["tool_use_id"]: call["agent_id"] for call in calls})
     for aid, (tuid, label) in matches.items():
         agents[aid]["labels"].add(label)
         agents[aid]["parent_tool"] = tuid

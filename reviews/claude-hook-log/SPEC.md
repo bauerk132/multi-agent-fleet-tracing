@@ -154,6 +154,10 @@ the rule **refuses to guess when there is more than one answer**:
 - Only tools named `Agent` are candidates. A subagent started any
   other way lands in `parent-unmatched`, which is visible and
   correct.
+- An Agent call made by agent X is never a candidate for X's own
+  Start, and an inferred edge that leads back to its own subagent
+  through the caller chain, at any depth, is withdrawn to
+  `parent-unmatched`.
 
 Real sample: Agent Pre :52.226 (`Explore`) and Start :52.546
 (`Explore`) give one candidate each way, so `parent-inferred`. The

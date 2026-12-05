@@ -346,7 +346,10 @@ Agent tool call started which subagent. A link is made only when there
 is exactly one candidate in each direction. A candidate is an Agent
 call in the same session that starts up to 1 s after the subagent
 starts, no more than 10 s before it, and has the same subagent type.
-Any other case gets a `parent-*` label and the turn as parent.
+Any other case gets a `parent-*` label and the turn as parent. An
+Agent call is never taken as the parent of a subagent that made that
+call itself or that sits above it in the caller chain: that edge is
+withdrawn to `parent-unmatched`.
 
 **Recorded exception: full MCP tool names.** For this source only,
 `gen_ai.tool.name` carries the full tool name, including `mcp__*`

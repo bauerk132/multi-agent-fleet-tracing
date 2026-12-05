@@ -416,6 +416,23 @@ class Matching(unittest.TestCase):
                        [self.C("t1", "Explore", 100.0), self.C("t2", "Plan", 100.1)])
         self.assertEqual(r, {"a": ("t1", "parent-inferred"), "b": ("t2", "parent-inferred")})
 
+    def test_call_made_by_the_start_itself_is_not_a_candidate(self):
+        own = dict(self.C("t1", "general-purpose", 100.0), agent_id="a")
+        r = self.match([self.S("a", "general-purpose", 100.3)], [own])
+        self.assertEqual(r, {"a": (None, "parent-unmatched")})
+        other = dict(self.C("t1", "general-purpose", 100.0), agent_id="b")
+        r = self.match([self.S("a", "general-purpose", 100.3)], [other])
+        self.assertEqual(r, {"a": ("t1", "parent-inferred")})
+        main = dict(self.C("t1", "general-purpose", 100.0), agent_id=None)
+        r = self.match([self.S("a", "general-purpose", 100.3)], [main])
+        self.assertEqual(r, {"a": ("t1", "parent-inferred")})
+
+    def test_own_call_does_not_make_the_start_ambiguous(self):
+        own = dict(self.C("t1", "Plan", 100.0), agent_id="a")
+        real = dict(self.C("t2", "Plan", 100.1), agent_id=None)
+        r = self.match([self.S("a", "Plan", 100.4)], [own, real])
+        self.assertEqual(r, {"a": ("t2", "parent-inferred")})
+
     def test_decision_block_markers_present_once(self):
         with open(convert.__file__, encoding="utf-8") as handle:
             src = handle.read()
@@ -469,6 +486,117 @@ class MatchingInConvert(Base):
                  agent_type="Explore"),
         ])
         self.assertEqual(c["parent_unmatched"], 1)
+
+
+def parent_cycle(spans):
+    """True when following parentSpanId from any span loops."""
+    parent = {s["spanId"]: s.get("parentSpanId") for s in spans}
+    for start in parent:
+        seen, cur = set(), start
+        while cur in parent and parent[cur] is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            cur = parent[cur]
+    return False
+
+
+class ParentCycleGuard(unittest.TestCase):
+    """HOOKLOG-CON-1-3: a subagent is never inferred as the child of its own call."""
+
+    def agent_call(self, tuid, ts, caller=None, subagent_type=None):
+        kw = dict(tool_name="Agent", tool_use_id=tuid, input={"subagent_type": subagent_type})
+        if caller is not None:
+            kw.update(scope="subagent", agent_id=caller, agent_type="whatever")
+        return line("PreToolUse", ts, **kw)
+
+    def start(self, aid, ts, typ):
+        return line("SubagentStart", ts, scope="subagent", agent_id=aid, agent_type=typ)
+
+    def assert_unmatched(self, spans, c, aid, prompt="p1"):
+        span = agent(spans, A, aid)
+        self.assertEqual(span["parentSpanId"], sid(A, "turn", prompt))
+        self.assertEqual(span["attributes"]["observation.completeness"],
+                         "end-missing+parent-unmatched")
+
+    def test_subagent_is_not_the_child_of_its_own_agent_call(self):
+        spans, c = run([
+            self.start("X", t(1), "general-purpose"),
+            self.agent_call("toolu_n", t(1, 500), caller="X",
+                            subagent_type="general-purpose"),
+        ])
+        self.assert_unmatched(spans, c, "X")
+        self.assertEqual((c["parent_inferred"], c["parent_unmatched"],
+                          c["parent_ambiguous"]), (0, 1, 0))
+        self.assertFalse(parent_cycle(spans))
+        self.assertEqual(tool(spans, A, "toolu_n")["parentSpanId"],
+                         sid(A, "agent", "X"))
+
+    def test_subagent_is_not_the_child_of_a_call_made_by_its_own_child(self):
+        # X and Y each launch the other's Start window: X -> call by Y, Y -> call by X.
+        spans, c = run([
+            self.agent_call("toolu_cy", t(1), caller="Y"),
+            self.agent_call("toolu_cx", t(1, 100), caller="X"),
+            self.start("Y", t(1, 200), "general-purpose"),
+            self.start("X", t(1, 500), "general-purpose"),
+        ])
+        self.assertFalse(parent_cycle(spans))
+        for aid in ("X", "Y"):
+            self.assert_unmatched(spans, c, aid)
+        self.assertEqual((c["parent_inferred"], c["parent_unmatched"],
+                          c["parent_ambiguous"]), (0, 2, 0))
+
+    def test_three_deep_cycle_withdraws_every_subagent_in_it(self):
+        # Each agent's call launches the next one's type; Z -> X closes the loop.
+        spans, c = run([
+            self.agent_call("toolu_cx", t(1), caller="X", subagent_type="TY"),
+            self.agent_call("toolu_cy", t(1), caller="Y", subagent_type="TZ"),
+            self.agent_call("toolu_cz", t(1), caller="Z", subagent_type="TX"),
+            self.start("X", t(1, 300), "TX"),
+            self.start("Y", t(1, 300), "TY"),
+            self.start("Z", t(1, 300), "TZ"),
+        ])
+        self.assertFalse(parent_cycle(spans))
+        for aid in ("X", "Y", "Z"):
+            self.assert_unmatched(spans, c, aid)
+        self.assertEqual((c["parent_inferred"], c["parent_unmatched"]), (0, 3))
+
+    def test_legitimate_nesting_keeps_its_inferred_edges(self):
+        spans, c = run([
+            self.agent_call("toolu_m", t(1), subagent_type="TX"),
+            self.start("X", t(1, 300), "TX"),
+            self.agent_call("toolu_x", t(2), caller="X", subagent_type="TY"),
+            self.start("Y", t(2, 300), "TY"),
+        ])
+        self.assertFalse(parent_cycle(spans))
+        self.assertEqual(agent(spans, A, "X")["parentSpanId"], sid(A, "tool", "toolu_m"))
+        self.assertEqual(agent(spans, A, "Y")["parentSpanId"], sid(A, "tool", "toolu_x"))
+        self.assertEqual((c["parent_inferred"], c["parent_unmatched"]), (2, 0))
+
+    def test_withdrawal_does_not_touch_an_unrelated_inferred_edge(self):
+        spans, c = run([
+            self.start("X", t(1), "general-purpose"),
+            self.agent_call("toolu_n", t(1, 500), caller="X",
+                            subagent_type="general-purpose"),
+            self.agent_call("toolu_e", t(5), subagent_type="Explore"),
+            self.start("E", t(5, 300), "Explore"),
+        ])
+        self.assertEqual(agent(spans, A, "E")["parentSpanId"], sid(A, "tool", "toolu_e"))
+        self.assertEqual(agent(spans, A, "E")["attributes"]["observation.completeness"],
+                         "end-missing+parent-inferred")
+        self.assertEqual((c["parent_inferred"], c["parent_unmatched"]), (1, 1))
+
+    def test_output_has_no_cycle_for_the_bridge(self):
+        spans, _ = run([
+            self.start("X", t(1), "general-purpose"),
+            self.agent_call("toolu_n", t(1, 500), caller="X",
+                            subagent_type="general-purpose"),
+        ])
+        raw = convert.serialize(spans)
+        kind, parsed, docs, _ = bridge._parse_source_snapshot(
+            raw, "claude-code", live=False, strict=True)
+        bridge._check_live_claude_code_spans(kind, parsed)
+        self.assertEqual(len(docs), 1)
 
 
 class Duplicates(Base):
