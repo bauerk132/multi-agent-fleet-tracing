@@ -99,6 +99,7 @@ observability/
   tests/test_claude_child.py  unittest suite, Milestone 2 (7 tests)
   hermes_plugin/              UNVERIFIED stubs only — do not install
   examples/                   staged doc examples only — unverified
+  claude_hook_log/            Claude Code hook logs to flat fleet spans (see its README)
   out/                        receiver JSONL output (created on run)
 ```
 

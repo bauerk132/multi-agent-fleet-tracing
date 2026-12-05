@@ -65,7 +65,7 @@ Run from the `observability/` directory:
 python -m agentscope_importer verify
 python -m agentscope_importer import <file> [--producer NAME]
 python -m agentscope_importer deliver <file> [--data-dir DIR] [--producer NAME]
-    [--server http://127.0.0.1:8765] [--synthetic-only]
+    [--server http://127.0.0.1:8765] [--synthetic-only | --live]
 python -m agentscope_importer receipt <import_id>
 python -m agentscope_importer purge
 python -m agentscope_importer stats
@@ -89,6 +89,20 @@ SHA-256 and records a per-trace crosswalk between Fleet run IDs and locally
 predicted AgentScope import/run IDs. Warning counts preserve duplicate warning
 occurrences. Token totals are `null` when no complete total is known; an
 explicit reported zero remains `0`.
+
+### Claude Code hook logs
+
+Convert the hook logs first, then deliver the span array live. Run both
+from `observability/`:
+
+```
+python -m claude_hook_log convert <day1.jsonl> [<day2.jsonl> ...] [--session <uuid>] --out <out.json>
+python -m agentscope_importer deliver <out.json> --live --producer claude-code --data-dir <dir> --server http://127.0.0.1:<port>
+```
+
+`--producer claude-code` is required for this source; the live gate refuses
+hook-log spans under any other producer. See `CONTRACT.md` §9 for the gate
+rules, the span mapping and the known gaps.
 
 The endpoint must be plain HTTP on an explicit literal loopback IP
 (`127.0.0.0/8` or `::1`). DNS names, environment proxies, and redirects are

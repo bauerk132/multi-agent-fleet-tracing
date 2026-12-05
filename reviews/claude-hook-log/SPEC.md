@@ -263,7 +263,8 @@ never log content.
 ## 8. Build split
 
 Kyle writes the candidate-matching core of §4 (a short function,
-`TODO(human)`). The rest is built and tested here.
+`TODO(human)`). The rest is built and tested here. On 2026-12-04 Kyle
+handed the core back ("You write it"), so Claude wrote it.
 
 ## 9. Review resolution (rev 1 → rev 2)
 

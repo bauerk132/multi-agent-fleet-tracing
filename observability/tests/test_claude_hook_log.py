@@ -1,0 +1,702 @@
+"""Tests for the claude_hook_log converter (synthetic fixtures only).
+
+Run from observability/:  python -B -m unittest tests.test_claude_hook_log -v
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from agentscope_importer import bridge  # noqa: E402
+from agentscope_importer.mapper import canonical_bytes, map_spans  # noqa: E402
+from claude_hook_log import _vocab, cli, convert  # noqa: E402
+
+FIX1 = os.path.join(HERE, "fixtures", "claude_hook_log_synthetic.jsonl")
+FIX2 = os.path.join(HERE, "fixtures", "claude_hook_log_synthetic_day2.jsonl")
+A = "11111111-2222-4333-8444-555555555551"
+B = "11111111-2222-4333-8444-555555555552"
+CANARIES = (
+    "CANARY_INPUT_7f3a", "CANARY_ERR_91bd", "CANARY_PATH_c2e8",
+    "CANARY_TOOL_5d1e", "CANARY_TYPE_a1b2",
+)
+NS = 1_000_000_000
+
+
+def read_lines(*paths):
+    lines = []
+    for path in paths:
+        with open(path, "rb") as handle:
+            lines.extend(handle.read().splitlines())
+    return lines
+
+
+def run(lines, session=None):
+    return convert.convert_lines(lines, session)
+
+
+def sid(session, kind, native):
+    text = "%s|%s|%s" % (session, kind, native)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def index(spans):
+    return {s["spanId"]: s for s in spans}
+
+
+def tool(spans, session, tuid):
+    return index(spans)[sid(session, "tool", tuid)]
+
+
+def agent(spans, session, aid):
+    return index(spans)[sid(session, "agent", aid)]
+
+
+def turn(spans, session, prompt):
+    return index(spans)[sid(session, "turn", prompt)]
+
+
+def line(event, ts, session=A, prompt="p1", **kw):
+    rec = {"ts": ts, "event": event, "session_id": session, "prompt_id": prompt,
+           "scope": "main", "agent_id": None, "agent_type": None}
+    rec.update(kw)
+    return json.dumps(rec).encode()
+
+
+def t(sec, ms=0):
+    return "2026-12-04T23:10:%02d.%03d+00:00" % (sec, ms)
+
+
+def ns_of(sec, ms=0):
+    return (1796425800 + sec) * NS + ms * 1_000_000  # 2026-12-04T23:10:00Z + offset
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lines = read_lines(FIX1, FIX2)
+        cls.spans, cls.counters = run(cls.lines)
+
+
+class FixtureShape(Base):
+    def test_counters(self):
+        c = self.counters
+        self.assertEqual(c["lines_unreadable"], 5)
+        self.assertEqual(c["duplicate_lines"], 1)
+        self.assertEqual(c["conflicting_duplicates"], 2)
+        self.assertEqual(c["null_prompt_lines"], 2)
+        self.assertEqual(c["trailing_stops"], 3)
+        self.assertEqual(c["parent_inferred"], 4)
+        self.assertEqual(c["parent_ambiguous"], 2)
+        self.assertEqual(c["parent_unmatched"], 1)
+        self.assertEqual(c["role_fallbacks"], 1)
+        self.assertEqual(c["tool_name_unsafe"], 1)
+        self.assertGreater(c["inputs_not_carried"], 0)
+
+    def test_two_traces_ids_and_session_attr(self):
+        self.assertEqual({s["traceId"] for s in self.spans},
+                         {A.replace("-", ""), B.replace("-", "")})
+        for s in self.spans:
+            tid = s["traceId"]
+            canon = "-".join((tid[:8], tid[8:12], tid[12:16], tid[16:20], tid[20:]))
+            self.assertEqual(s["attributes"]["session.id"], canon)
+            self.assertEqual(s["attributes"]["agent.name"], "claude-code")
+            self.assertEqual(s["attributes"]["observation.source"], "hook-log")
+
+    def test_span_id_formula_and_uppercase_session(self):
+        spans, _ = run([line("PreToolUse", t(0), session=A.upper(), tool_name="Bash",
+                             tool_use_id="toolu_u")])
+        self.assertTrue(all(s["traceId"] == A.replace("-", "") for s in spans))
+        self.assertTrue(all(s["attributes"]["session.id"] == A for s in spans))
+        self.assertIn(sid(A, "tool", "toolu_u"), {s["spanId"] for s in spans})
+
+    def test_clock_helper(self):
+        spans, _ = run([line("PreToolUse", t(0), tool_name="Bash", tool_use_id="toolu_x")])
+        self.assertEqual(tool(spans, A, "toolu_x")["startTimeUnixNano"], ns_of(0))
+
+    def test_output_sorted_flat_and_in_vocab(self):
+        keys = [(s["traceId"], s["spanId"]) for s in self.spans]
+        self.assertEqual(keys, sorted(keys))
+        allowed = {"traceId", "spanId", "parentSpanId", "name", "startTimeUnixNano",
+                   "endTimeUnixNano", "status", "attributes"}
+        for s in self.spans:
+            self.assertLessEqual(set(s), allowed)
+            self.assertIn(s["name"], _vocab.SPAN_NAMES)
+            self.assertLessEqual(set(s["attributes"]), _vocab.OUTPUT_ATTRIBUTE_KEYS)
+            for key in ("startTimeUnixNano", "endTimeUnixNano"):
+                if key in s:
+                    self.assertIsInstance(s[key], int)
+            labels = s["attributes"].get("observation.completeness")
+            if labels:
+                parts = labels.split("+")
+                self.assertEqual(parts, sorted(parts))
+                self.assertLessEqual(set(parts), _vocab.COMPLETENESS_LABELS)
+            self.assertIsInstance(s["attributes"]["turn.id"], str)
+
+    def test_vocab_are_frozensets(self):
+        for value in (_vocab.SPAN_NAMES, _vocab.OUTPUT_ATTRIBUTE_KEYS,
+                      _vocab.COMPLETENESS_LABELS):
+            self.assertIsInstance(value, frozenset)
+
+    def test_roots_are_derived_main_turns(self):
+        roots = [s for s in self.spans if "parentSpanId" not in s]
+        self.assertTrue(roots)
+        for s in roots:
+            self.assertEqual(s["attributes"]["agent.role"], "main")
+            self.assertEqual(s["attributes"]["observation.completeness"], "derived")
+
+
+class Pairing(Base):
+    def test_out_of_order_post_before_pre(self):
+        span = tool(self.spans, A, "toolu_01A009")
+        self.assertEqual(span["status"], "ok")
+        self.assertEqual(span["endTimeUnixNano"] - span["startTimeUnixNano"], 400_000_000)
+        self.assertNotIn("observation.completeness", span["attributes"])
+
+    def test_pre_only(self):
+        span = tool(self.spans, A, "toolu_01A007")
+        self.assertEqual(span["status"], "unknown")
+        self.assertNotIn("endTimeUnixNano", span)
+        self.assertEqual(span["attributes"]["observation.completeness"], "end-missing")
+
+    def test_post_only_with_duration(self):
+        span = tool(self.spans, A, "toolu_01A008")
+        self.assertEqual(span["endTimeUnixNano"] - span["startTimeUnixNano"], 30_000_000)
+        self.assertNotIn("observation.completeness", span["attributes"])
+
+    def test_post_only_without_duration(self):
+        span = tool(self.spans, A, "toolu_01A010")
+        self.assertNotIn("startTimeUnixNano", span)
+        self.assertIn("endTimeUnixNano", span)
+        self.assertEqual(span["attributes"]["observation.completeness"], "start-missing")
+
+    def test_start_is_post_ts_minus_duration(self):
+        span = tool(self.spans, A, "toolu_01A001")  # Post 23:00:01.250, 40 ms
+        self.assertEqual(span["endTimeUnixNano"] % NS, 250_000_000)
+        self.assertEqual(span["endTimeUnixNano"] - span["startTimeUnixNano"], 40_000_000)
+
+    def test_post_without_duration_uses_pre_ts(self):
+        spans, _ = run([
+            line("PostToolUse", t(2, 500), tool_name="Glob", tool_use_id="toolu_a"),
+            line("PreToolUse", t(2, 100), tool_name="Glob", tool_use_id="toolu_a"),
+        ])
+        span = tool(spans, A, "toolu_a")
+        self.assertEqual(span["startTimeUnixNano"], ns_of(2, 100))
+        self.assertEqual(span["endTimeUnixNano"], ns_of(2, 500))
+
+    def test_duration_wins_over_pre_ts(self):
+        spans, _ = run([
+            line("PreToolUse", t(2, 0), tool_name="Glob", tool_use_id="toolu_a"),
+            line("PostToolUse", t(2, 500), tool_name="Glob", tool_use_id="toolu_a", duration_ms=10),
+        ])
+        self.assertEqual(tool(spans, A, "toolu_a")["startTimeUnixNano"], ns_of(2, 490))
+
+    def test_subagent_tools_under_agent(self):
+        ex = agent(self.spans, A, "agent-ex1")
+        for tuid in ("toolu_01A003", "toolu_01A004"):
+            span = tool(self.spans, A, tuid)
+            self.assertEqual(span["parentSpanId"], ex["spanId"])
+            self.assertEqual(span["attributes"]["agent.role"], "subagent:Explore")
+        self.assertEqual(tool(self.spans, A, "toolu_01A001")["attributes"]["agent.role"], "main")
+
+    def test_mcp_name_kept_and_unsafe_name_dropped(self):
+        self.assertEqual(tool(self.spans, B, "toolu_01B002")["attributes"]["gen_ai.tool.name"],
+                         "mcp__hivemind__memory_write")
+        self.assertNotIn("gen_ai.tool.name", tool(self.spans, A, "toolu_01A019")["attributes"])
+        self.assertEqual(tool(self.spans, A, "toolu_01A001")["attributes"]["gen_ai.tool.call.id"],
+                         "toolu_01A001")
+
+    def test_long_tool_name_dropped(self):
+        spans, c = run([line("PreToolUse", t(1), tool_name="a" * 129, tool_use_id="toolu_l")])
+        self.assertNotIn("gen_ai.tool.name", tool(spans, A, "toolu_l")["attributes"])
+        self.assertEqual(c["tool_name_unsafe"], 1)
+
+    def test_shuffled_lines_give_identical_bytes(self):
+        want = convert.serialize(self.spans)
+        for seed in range(12):
+            shuffled = list(self.lines)
+            random.Random(seed).shuffle(shuffled)
+            spans, counters = run(shuffled)
+            self.assertEqual(convert.serialize(spans), want, seed)
+            self.assertEqual(counters, self.counters, seed)
+
+    def test_multi_file_equals_merged_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            merged = os.path.join(tmp, "merged.jsonl")
+            with open(merged, "wb") as handle:
+                handle.write(b"\n".join(self.lines) + b"\n")
+            outs = [os.path.join(tmp, n) for n in ("a.json", "b.json", "c.json")]
+            argvs = [["convert", FIX1, FIX2, "--out", outs[0]],
+                     ["convert", merged, "--out", outs[1]],
+                     ["convert", FIX2, FIX1, "--out", outs[2]]]
+            stdouts = []
+            for argv in argvs:
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    self.assertEqual(cli.main(argv), 0)
+                stdouts.append(buf.getvalue())
+            raws = []
+            for p in outs:
+                with open(p, "rb") as handle:
+                    raws.append(handle.read())
+            self.assertEqual(raws[0], raws[1])
+            self.assertEqual(raws[0], raws[2])
+            self.assertEqual(stdouts[0], stdouts[1])
+
+    def test_cross_midnight_pairs_across_files(self):
+        day1, _ = run(read_lines(FIX1))
+        self.assertNotIn("endTimeUnixNano", tool(day1, A, "toolu_01A016"))
+        self.assertIn("endTimeUnixNano", tool(self.spans, A, "toolu_01A016"))
+        self.assertEqual(agent(day1, A, "agent-xf1")["status"], "unknown")
+        self.assertEqual(agent(self.spans, A, "agent-xf1")["status"], "ok")
+
+
+class Status(Base):
+    def test_failure_is_error_without_text(self):
+        span = tool(self.spans, A, "toolu_01A005")
+        self.assertEqual(span["status"], {"code": 2, "message": "Tool failed; details withheld"})
+        self.assertEqual(span["attributes"]["error.type"], "ToolError")
+        self.assertEqual(span["endTimeUnixNano"] - span["startTimeUnixNano"], 120_000_000)
+
+    def test_interrupt_is_cancelled(self):
+        span = tool(self.spans, A, "toolu_01A006")
+        self.assertEqual(span["status"], "cancelled")
+        self.assertEqual(span["attributes"]["error.type"], "Cancelled")
+
+    def test_message_matches_claude_code_plugin(self):
+        from claude_code_plugin import mapping
+        self.assertEqual(convert.TOOL_ERROR_MESSAGE, mapping.SAFE_MSG["tool"])
+
+    def test_turn_rollup_on_fixture(self):
+        self.assertEqual(turn(self.spans, A, "prompt-A2")["status"]["code"], 2)
+        self.assertEqual(turn(self.spans, A, "prompt-A1")["status"], "ok")
+        self.assertEqual(turn(self.spans, A, "prompt-A3")["status"], "unknown")
+        self.assertEqual(turn(self.spans, B, "prompt-B2")["status"]["code"], 2)
+
+    def test_rollup_rules(self):
+        ok = line("PostToolUse", t(1), tool_name="Bash", tool_use_id="toolu_1", duration_ms=5)
+        intr = line("PostToolUseFailure", t(2), tool_name="Bash", tool_use_id="toolu_2",
+                    duration_ms=5, is_interrupt=True, error="x")
+        err = line("PostToolUseFailure", t(4), tool_name="Bash", tool_use_id="toolu_4",
+                   duration_ms=5, is_interrupt=False, error="x")
+        pre = line("PreToolUse", t(3), tool_name="Bash", tool_use_id="toolu_3")
+        self.assertEqual(turn(run([ok, intr])[0], A, "p1")["status"], "cancelled")
+        self.assertEqual(turn(run([ok, pre])[0], A, "p1")["status"], "unknown")
+        self.assertEqual(turn(run([ok])[0], A, "p1")["status"], "ok")
+        self.assertEqual(turn(run([ok, intr, err])[0], A, "p1")["status"]["code"], 2)
+
+    def test_turn_times_are_min_start_max_end_of_members(self):
+        span = turn(self.spans, A, "prompt-A1")
+        members = [s for s in self.spans if s.get("parentSpanId") == span["spanId"]]
+        self.assertEqual(span["startTimeUnixNano"],
+                         min(m["startTimeUnixNano"] for m in members if "startTimeUnixNano" in m))
+        self.assertEqual(span["endTimeUnixNano"],
+                         max(m["endTimeUnixNano"] for m in members if "endTimeUnixNano" in m))
+
+    def test_turn_with_only_startless_members(self):
+        t4 = turn(self.spans, A, "prompt-A4")
+        self.assertNotIn("startTimeUnixNano", t4)
+        self.assertIn("endTimeUnixNano", t4)
+        self.assertEqual(t4["status"], "ok")
+        self.assertNotIn("startTimeUnixNano", turn(self.spans, A, "prompt-A5"))
+
+    def test_turn_ordinals(self):
+        for p, want in (("prompt-A1", "1"), ("prompt-A2", "2"), ("prompt-A3", "3"),
+                        ("prompt-A9", "9")):
+            self.assertEqual(turn(self.spans, A, p)["attributes"]["turn.id"], want)
+
+    def test_untyped_trailing_stops_are_ok_and_unlabelled(self):
+        for aid, prompt in (("agent-tr1", "prompt-A1"), ("agent-tr2", "prompt-A4"),
+                            ("agent-tr3", "prompt-A10")):
+            span = agent(self.spans, A, aid)
+            self.assertEqual(span["status"], "ok")
+            self.assertEqual(span["attributes"]["agent.role"], "subagent")
+            self.assertNotIn("startTimeUnixNano", span)
+            self.assertIn("endTimeUnixNano", span)
+            self.assertEqual(span["attributes"]["observation.completeness"], "start-missing")
+            self.assertEqual(span["parentSpanId"], sid(A, "turn", prompt))
+
+    def test_subagent_without_stop_is_unknown(self):
+        span = agent(self.spans, A, "agent-pl2")
+        self.assertEqual(span["status"], "unknown")
+        self.assertNotIn("endTimeUnixNano", span)
+        self.assertIn("end-missing", span["attributes"]["observation.completeness"])
+
+    def test_stop_with_next_turn_prompt_uses_start_turn(self):
+        span = agent(self.spans, A, "agent-ex1")
+        self.assertEqual(span["attributes"]["turn.id"], "1")
+        self.assertEqual(span["endTimeUnixNano"] % NS, 0)  # earliest Stop, :05.000
+        self.assertEqual(span["startTimeUnixNano"] % NS, 546_000_000)
+
+    def test_agent_known_only_from_tool_lines(self):
+        kw = dict(prompt="pA", scope="subagent", agent_id="ag-x", agent_type="Explore",
+                  tool_name="Read", tool_use_id="toolu_t1")
+        spans, c = run([line("PreToolUse", t(1), **kw),
+                        line("PostToolUse", t(2), duration_ms=3, **kw)])
+        span = agent(spans, A, "ag-x")
+        self.assertEqual(span["attributes"]["agent.role"], "subagent")
+        self.assertEqual(span["attributes"]["observation.completeness"],
+                         "end-missing+start-missing")
+        self.assertEqual(span["status"], "unknown")
+        self.assertEqual(span["parentSpanId"], sid(A, "turn", "pA"))
+        self.assertEqual(tool(spans, A, "toolu_t1")["parentSpanId"], span["spanId"])
+        self.assertEqual(c["parent_unmatched"] + c["parent_inferred"] + c["parent_ambiguous"], 0)
+
+
+class Matching(unittest.TestCase):
+    def match(self, starts, calls, **kw):
+        return convert.match_subagent_parents(starts, calls, **kw)
+
+    def S(self, aid, typ, ts):
+        return {"agent_id": aid, "agent_type": typ, "ts": ts}
+
+    def C(self, tuid, typ, ts):
+        return {"tool_use_id": tuid, "subagent_type": typ, "ts": ts}
+
+    def test_one_candidate_inferred(self):
+        r = self.match([self.S("a", "Explore", 100.3)], [self.C("t1", "Explore", 100.0)])
+        self.assertEqual(r, {"a": ("t1", "parent-inferred")})
+
+    def test_two_calls_one_start_ambiguous(self):
+        r = self.match([self.S("a", "Plan", 100.4)],
+                       [self.C("t1", "Plan", 100.0), self.C("t2", "Plan", 100.1)])
+        self.assertEqual(r, {"a": (None, "parent-ambiguous")})
+
+    def test_two_starts_one_call_ambiguous(self):
+        r = self.match([self.S("a", "Plan", 100.4), self.S("b", "Plan", 100.5)],
+                       [self.C("t1", "Plan", 100.0)])
+        self.assertEqual(r, {"a": (None, "parent-ambiguous"), "b": (None, "parent-ambiguous")})
+
+    def test_two_by_two_ambiguous(self):
+        r = self.match([self.S("a", "Plan", 100.4), self.S("b", "Plan", 100.5)],
+                       [self.C("t1", "Plan", 100.0), self.C("t2", "Plan", 100.1)])
+        self.assertEqual(set(r.values()), {(None, "parent-ambiguous")})
+
+    def test_unmatched_no_calls(self):
+        self.assertEqual(self.match([self.S("a", "Explore", 100.0)], []),
+                         {"a": (None, "parent-unmatched")})
+
+    def test_outside_window(self):
+        r = self.match([self.S("a", "Explore", 111.0)], [self.C("t1", "Explore", 100.0)])
+        self.assertEqual(r["a"], (None, "parent-unmatched"))
+        r = self.match([self.S("a", "Explore", 110.0)], [self.C("t1", "Explore", 100.0)])
+        self.assertEqual(r["a"], ("t1", "parent-inferred"))
+
+    def test_type_mismatch(self):
+        r = self.match([self.S("a", "Plan", 100.3)], [self.C("t1", "Explore", 100.0)])
+        self.assertEqual(r["a"], (None, "parent-unmatched"))
+
+    def test_jitter_tolerance(self):
+        r = self.match([self.S("a", "Explore", 100.0)], [self.C("t1", "Explore", 100.9)])
+        self.assertEqual(r["a"], ("t1", "parent-inferred"))
+        r = self.match([self.S("a", "Explore", 100.0)], [self.C("t1", "Explore", 101.5)])
+        self.assertEqual(r["a"], (None, "parent-unmatched"))
+
+    def test_no_subagent_type_is_general_purpose(self):
+        r = self.match([self.S("a", "general-purpose", 100.3)], [self.C("t1", None, 100.0)])
+        self.assertEqual(r["a"], ("t1", "parent-inferred"))
+        r = self.match([self.S("a", "Explore", 100.3)], [self.C("t1", None, 100.0)])
+        self.assertEqual(r["a"], (None, "parent-unmatched"))
+
+    def test_two_independent_pairs_both_inferred(self):
+        r = self.match([self.S("a", "Explore", 100.3), self.S("b", "Plan", 100.4)],
+                       [self.C("t1", "Explore", 100.0), self.C("t2", "Plan", 100.1)])
+        self.assertEqual(r, {"a": ("t1", "parent-inferred"), "b": ("t2", "parent-inferred")})
+
+    def test_decision_block_markers_present_once(self):
+        with open(convert.__file__, encoding="utf-8") as handle:
+            src = handle.read()
+        self.assertEqual(src.count("# --- decision block start ---"), 1)
+        self.assertEqual(src.count("# --- decision block end ---"), 1)
+
+
+class MatchingInConvert(Base):
+    def test_inferred_parent_is_agent_tool_span(self):
+        ex = agent(self.spans, A, "agent-ex1")
+        self.assertEqual(ex["parentSpanId"], sid(A, "tool", "toolu_01A002"))
+        self.assertEqual(ex["attributes"]["observation.completeness"], "parent-inferred")
+        # The background launch: the subagent outlives its Agent tool span.
+        self.assertGreater(ex["endTimeUnixNano"],
+                           tool(self.spans, A, "toolu_01A002")["endTimeUnixNano"])
+
+    def test_parallel_same_type_ambiguous_parent_is_turn(self):
+        for aid in ("agent-pl1", "agent-pl2"):
+            span = agent(self.spans, A, aid)
+            self.assertEqual(span["parentSpanId"], sid(A, "turn", "prompt-A3"))
+            self.assertIn("parent-ambiguous", span["attributes"]["observation.completeness"])
+
+    def test_unmatched_start(self):
+        span = agent(self.spans, A, "agent-um1")
+        self.assertEqual(span["parentSpanId"], sid(A, "turn", "prompt-A7"))
+        self.assertEqual(span["attributes"]["observation.completeness"], "parent-unmatched")
+
+    def test_no_subagent_type_call_matches_general_purpose(self):
+        span = agent(self.spans, A, "agent-gp1")
+        self.assertEqual(span["parentSpanId"], sid(A, "tool", "toolu_01A013"))
+        self.assertEqual(span["attributes"]["agent.role"], "subagent:general-purpose")
+
+    def test_unsafe_agent_type_falls_back_but_still_matches(self):
+        span = agent(self.spans, A, "agent-un1")
+        self.assertEqual(span["attributes"]["agent.role"], "subagent")
+        self.assertEqual(span["parentSpanId"], sid(A, "tool", "toolu_01A014"))
+        self.assertEqual(tool(self.spans, A, "toolu_01A018")["attributes"]["agent.role"],
+                         "subagent")
+
+    def test_long_agent_type_falls_back(self):
+        spans, c = run([line("SubagentStart", t(1), scope="subagent", agent_id="ag",
+                             agent_type="T" * 120)])
+        self.assertEqual(agent(spans, A, "ag")["attributes"]["agent.role"], "subagent")
+        self.assertEqual(c["role_fallbacks"], 1)
+
+    def test_only_agent_named_pre_events_are_candidates(self):
+        spans, c = run([
+            line("PreToolUse", t(1), tool_name="Task", tool_use_id="toolu_1",
+                 input={"subagent_type": "Explore"}),
+            line("SubagentStart", t(1, 300), scope="subagent", agent_id="ag",
+                 agent_type="Explore"),
+        ])
+        self.assertEqual(c["parent_unmatched"], 1)
+
+
+class Duplicates(Base):
+    def test_exact_duplicate_collapses(self):
+        one = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_d")
+        spans, c = run([one, one, one])
+        self.assertEqual(c["duplicate_lines"], 2)
+        self.assertEqual(c["conflicting_duplicates"], 0)
+        self.assertEqual(len([s for s in spans if s["name"] == "tool.exec"]), 1)
+
+    def test_conflicting_pre_keeps_earliest(self):
+        late = line("PreToolUse", t(5), tool_name="Bash", tool_use_id="toolu_d")
+        early = line("PreToolUse", t(2), tool_name="Bash", tool_use_id="toolu_d")
+        for order in ([late, early], [early, late]):
+            spans, c = run(order)
+            self.assertEqual(c["conflicting_duplicates"], 1)
+            self.assertEqual(tool(spans, A, "toolu_d")["startTimeUnixNano"], ns_of(2))
+
+    def test_conflicting_post_and_failure_keep_earliest(self):
+        ok = line("PostToolUse", t(5), tool_name="Bash", tool_use_id="toolu_d", duration_ms=1)
+        bad = line("PostToolUseFailure", t(3), tool_name="Bash", tool_use_id="toolu_d",
+                   duration_ms=1, is_interrupt=False, error="x")
+        spans, c = run([ok, bad])
+        self.assertEqual(c["conflicting_duplicates"], 1)
+        self.assertEqual(tool(spans, A, "toolu_d")["status"]["code"], 2)
+
+    def test_same_ts_tie_break_is_content_only(self):
+        a = line("PreToolUse", t(2), tool_name="Bash", tool_use_id="toolu_d", prompt="pa")
+        b = line("PreToolUse", t(2), tool_name="Bash", tool_use_id="toolu_d", prompt="pb")
+        self.assertEqual(convert.serialize(run([a, b])[0]), convert.serialize(run([b, a])[0]))
+
+    def test_conflicting_start_and_stop(self):
+        kw = dict(scope="subagent", agent_id="ag", agent_type="Explore")
+        spans, c = run([
+            line("SubagentStart", t(1), **kw), line("SubagentStart", t(2), **kw),
+            line("SubagentStop", t(9), **kw), line("SubagentStop", t(8), **kw),
+        ])
+        self.assertEqual(c["conflicting_duplicates"], 2)
+        span = agent(spans, A, "ag")
+        self.assertEqual(span["startTimeUnixNano"], ns_of(1))
+        self.assertEqual(span["endTimeUnixNano"], ns_of(8))
+
+    def test_span_id_collision_refused(self):
+        with mock.patch.object(convert, "span_id_for", lambda *a: "0" * 16):
+            with self.assertRaises(convert.ConvertError) as ctx:
+                run(self.lines)
+        self.assertEqual(ctx.exception.code, "span_id_collision")
+
+    def test_no_collision_in_fixture(self):
+        ids = [s["spanId"] for s in self.spans]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_unreadable_lines_counted(self):
+        bad = [b"", b"   ", b"{oops", b"[1]", b"7", b'{"event": "PreToolUse"}',
+               line("PreToolUse", t(1), session="nope", tool_name="Bash", tool_use_id="x"),
+               line("PreToolUse", t(1), tool_name="Bash", tool_use_id=None),
+               line("SubagentStart", t(1), agent_id=None),
+               b"\xff\xfe"]
+        spans, c = run(bad)
+        self.assertEqual(spans, [])
+        self.assertEqual(c["lines_unreadable"], len(bad))
+
+    def test_unknown_event_is_ignored_not_unreadable(self):
+        spans, c = run([line("UserPromptSubmit", t(1))])
+        self.assertEqual((spans, c["events_ignored"], c["lines_unreadable"]), ([], 1, 0))
+
+    def test_null_prompt_turn(self):
+        span = turn(self.spans, A, "")
+        self.assertEqual(span["attributes"]["turn.id"], "0")
+        self.assertEqual(tool(self.spans, A, "toolu_01A015")["parentSpanId"], span["spanId"])
+        self.assertEqual(self.counters["null_prompt_lines"], 2)
+
+    def test_session_filter(self):
+        spans, _ = run(self.lines, session=B.upper())
+        self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
+
+
+class Privacy(Base):
+    def test_canaries_absent_from_output_bytes(self):
+        raw = convert.serialize(self.spans)
+        for canary in CANARIES:
+            self.assertNotIn(canary.encode(), raw)
+        for needle in (b"@", b"C:\\\\", b"redacted", b"agent_transcript", b"response_chars"):
+            self.assertNotIn(needle, raw)
+
+    def test_canaries_absent_from_cli_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "o.json")
+            cmd = [sys.executable, "-B", "-m", "claude_hook_log", "convert", FIX1, FIX2,
+                   "--out", out]
+            proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            combined = proc.stdout + proc.stderr
+            for needle in CANARIES + (tmp, FIX1, "Traceback"):
+                self.assertNotIn(needle, combined)
+            self.assertIn("spans_written", proc.stdout)
+            with open(out, "rb") as handle:
+                raw = handle.read()
+            for canary in CANARIES:
+                self.assertNotIn(canary.encode(), raw)
+            self.assertEqual(raw, convert.serialize(self.spans))
+            proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(json.loads(proc.stdout), {"error": "output_exists"})
+            self.assertNotIn(tmp, proc.stdout + proc.stderr)
+
+    def test_bridge_accepts_every_trace(self):
+        counts = {}
+        for span in self.spans:
+            counts[span["traceId"]] = counts.get(span["traceId"], 0) + 1
+        result = map_spans(self.spans, "claude-code")
+        self.assertEqual(result["dropped"], [])
+        self.assertEqual(result["unreadable"], 0)
+        self.assertEqual(len(result["documents"]), len(counts))
+        for trace_id, doc in result["documents"]:
+            self.assertEqual(len(doc["spans"]), counts[trace_id])
+            bridge.validate_artifact(doc, canonical_bytes(doc))
+            self.assertEqual(doc["run"]["metadata"]["producer"], "claude-code")
+
+    def test_bridge_accepts_each_session_alone(self):
+        for session in (A, B):
+            spans, _ = run(self.lines, session=session)
+            result = map_spans(spans, "claude-code")
+            self.assertEqual(result["dropped"], [])
+            for _, doc in result["documents"]:
+                bridge.validate_artifact(doc, canonical_bytes(doc))
+
+
+class CliRefusals(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.out = os.path.join(self.tmp, "out.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def call(self, argv):
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, buf.getvalue(), err.getvalue()
+
+    def assertRefused(self, argv, name, exit_code=2):
+        code, out, err = self.call(argv)
+        self.assertEqual(code, exit_code)
+        self.assertEqual(json.loads(out), {"error": name})
+        self.assertFalse(os.path.exists(self.out))
+        self.assertNotIn(self.tmp, out + err)
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".tmp")], [])
+
+    def write(self, name, data):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_success_counters(self):
+        code, out, _ = self.call(["convert", FIX1, FIX2, "--out", self.out])
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual(list(result), sorted(result))
+        self.assertTrue(all(isinstance(v, int) for v in result.values()))
+        with open(self.out, encoding="ascii") as handle:
+            self.assertEqual(result["spans_written"], len(json.load(handle)))
+
+    def test_input_too_large(self):
+        with mock.patch.object(cli, "MAX_TOTAL_BYTES", 100):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "input_too_large")
+
+    def test_input_too_large_counts_all_files_together(self):
+        size = os.path.getsize(FIX1) + os.path.getsize(FIX2) - 1
+        with mock.patch.object(cli, "MAX_TOTAL_BYTES", size):
+            self.assertRefused(["convert", FIX1, FIX2, "--out", self.out], "input_too_large")
+
+    def test_input_unreadable(self):
+        self.assertRefused(["convert", os.path.join(self.tmp, "missing.jsonl"),
+                            "--out", self.out], "input_unreadable")
+
+    def test_output_exists_checked_before_reading(self):
+        self.write("out.json", b"keep")
+        code, out, _ = self.call(["convert", os.path.join(self.tmp, "missing.jsonl"),
+                                  "--out", self.out])
+        self.assertEqual((code, json.loads(out)), (2, {"error": "output_exists"}))
+        with open(self.out, "rb") as handle:
+            self.assertEqual(handle.read(), b"keep")
+
+    def test_output_too_large(self):
+        with mock.patch.object(cli, "MAX_OUTPUT_BYTES", 10):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "output_too_large")
+
+    def test_output_unwritable(self):
+        out = os.path.join(self.tmp, "no_such_dir", "out.json")
+        code, stdout, _ = self.call(["convert", FIX1, "--out", out])
+        self.assertEqual((code, json.loads(stdout)), (2, {"error": "output_unwritable"}))
+
+    def test_output_unwritable_on_replace_failure(self):
+        with mock.patch.object(cli.os, "replace", side_effect=OSError("x")):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "output_unwritable")
+
+    def test_span_id_collision(self):
+        with mock.patch.object(convert, "span_id_for", lambda *a: "f" * 16):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "span_id_collision")
+
+    def test_too_many_spans(self):
+        with mock.patch.object(convert, "MAX_SPANS", 5):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "too_many_spans")
+
+    def test_session_invalid(self):
+        self.assertRefused(["convert", FIX1, "--session", "CANARY_INPUT_7f3a",
+                            "--out", self.out], "session_invalid")
+
+    def test_no_spans_exits_one(self):
+        path = self.write("junk.jsonl", b"garbage\n\n{}\n")
+        self.assertRefused(["convert", path, "--out", self.out], "no_spans", exit_code=1)
+
+    def test_session_flag_keeps_one_session(self):
+        code, _, _ = self.call(["convert", FIX1, FIX2, "--session", B, "--out", self.out])
+        self.assertEqual(code, 0)
+        with open(self.out, encoding="ascii") as handle:
+            spans = json.load(handle)
+        self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
+
+    def test_usage_error_is_fixed_text(self):
+        code, out, err = self.call(["convert", "CANARY_INPUT_7f3a"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("CANARY", out + err)
+
+
+if __name__ == "__main__":
+    unittest.main()
