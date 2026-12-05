@@ -884,6 +884,47 @@ class LiveHookLogBridgeTests(unittest.TestCase):
         )
         self.assert_copilot_refused(raw)
 
+    # HOOKLOG-SEC-3-1: the JSONL parse decodes with errors="replace", so the
+    # producer gate must decode the same way. One invalid byte anywhere in a
+    # JSONL snapshot must not let a hook-log span through under copilot.
+    def assert_invalid_byte_refused(self, raw):
+        text = self.assert_copilot_refused(raw)
+        self.assertIn("hook-log spans are accepted only with producer claude-code", text)
+
+    def test_hook_log_jsonl_with_leading_invalid_byte_refused_for_copilot_live(self):
+        line = json.dumps(hook_log_spans()[0], sort_keys=True).encode("utf-8")
+        self.assert_invalid_byte_refused(b"\xff\n" + line)
+
+    def test_hook_log_jsonl_with_invalid_byte_in_the_hook_log_line_refused_for_copilot_live(self):
+        span = hook_log_spans()[0]
+        span["attributes"]["note.dropped"] = "MARK"
+        line = json.dumps(span, sort_keys=True).encode("utf-8")
+        self.assertEqual(line.count(b"MARK"), 1)
+        self.assert_invalid_byte_refused(line.replace(b"MARK", b"a\xffb"))
+
+    def test_hook_log_jsonl_with_invalid_byte_after_the_hook_log_line_refused_for_copilot_live(self):
+        line = json.dumps(hook_log_spans()[0], sort_keys=True).encode("utf-8")
+        self.assert_invalid_byte_refused(line + b"\n\xff\n")
+
+    def test_hook_log_jsonl_with_crlf_and_invalid_byte_refused_for_copilot_live(self):
+        line = json.dumps(hook_log_spans()[0], sort_keys=True).encode("utf-8")
+        self.assert_invalid_byte_refused(b"\xff\r\n" + line + b"\r\n")
+
+    def test_copilot_jsonl_with_invalid_byte_and_no_hook_log_source_not_refused_by_the_gate(self):
+        spans = hook_log_spans()
+        for span in spans:
+            span["attributes"]["observation.source"] = "otel-export"
+        raw = b"\xff\n" + b"\n".join(
+            json.dumps(span, sort_keys=True).encode("utf-8") for span in spans
+        )
+        self.assertFalse(bridge._carries_hook_log_source(raw))
+        with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
+            deliver_snapshot(
+                self.conn, raw, "copilot",
+                "http://127.0.0.1:8765", "fake-token", live=True,
+            )
+        self.assertEqual(send.call_count, 1)
+
     def test_hook_log_otlp_attribute_refused_for_copilot_live(self):
         spans = []
         for span in hook_log_spans():

@@ -1018,6 +1018,16 @@ def _refuse_dropped_runs(mapped, strict):
         raise BridgeError("live snapshot has a duplicate span id or a parent cycle; refused before import")
 
 
+def _decode_jsonl_snapshot(raw):
+    """Decode a snapshot the way the JSONL parse reads it: invalid bytes become U+FFFD.
+
+    Shared by `_parse_source_snapshot` and the producer gate
+    `_carries_hook_log_source`, so the gate sees every record the parse
+    will deliver and the two cannot drift apart.
+    """
+    return raw.decode("utf-8", errors="replace")
+
+
 def _parse_source_snapshot(raw, producer, live=False, *, strict=False):
     """Parse one bounded source snapshot into canonical documents.
 
@@ -1101,7 +1111,7 @@ def _parse_source_snapshot(raw, producer, live=False, *, strict=False):
     if parsed is not None:
         return "unsupported", parsed, [], normalization
 
-    text = raw.decode("utf-8", errors="replace")
+    text = _decode_jsonl_snapshot(raw)
     spans = []
     unreadable_lines = 0
     for line in text.splitlines():
@@ -1919,13 +1929,13 @@ def _carries_hook_log_source(raw):
     Looks at the snapshot as delivered, before any live Copilot normalization
     can rename or drop attributes. Understands a JSON document (array,
     OTLP or canonical) and JSONL; flat attribute maps and OTLP key/value
-    entries both count. Never raises on malformed input: such input is left
-    to the normal parse, which refuses it.
+    entries both count. Decodes with `_decode_jsonl_snapshot`, exactly as the
+    JSONL parse does, so an invalid byte cannot hide a hook-log record from
+    the gate. Never raises on malformed input: lines that are not JSON are
+    skipped here (the normal parse counts them as unreadable lines and
+    delivers only the records it can read, all of which this gate has seen).
     """
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
+    text = _decode_jsonl_snapshot(raw)
     documents = []
     try:
         documents.append(json.loads(text))
