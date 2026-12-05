@@ -791,6 +791,97 @@ class MalformedLines(unittest.TestCase):
         self.assertIn(sid(A, "tool", "toolu_bd"), ids)
 
 
+class LoneSurrogates(unittest.TestCase):
+    """HOOKLOG-SEC-2-3: a JSON-escaped lone surrogate in a read field is one bad line.
+
+    The surrogates are built at runtime and only ever held in memory: json.dumps
+    writes them as ASCII \\udXXX escapes, so no file or stream gets a decoded one.
+    """
+
+    LO = json.loads('"\\ud800"')
+    HI = json.loads('"\\udfff"')
+    MID = json.loads('"\\udc00"')
+
+    def tool_pair(self, tuid, session=A, **kw):
+        return [line("PreToolUse", t(1), session=session, tool_name="Bash",
+                     tool_use_id=tuid, **kw),
+                line("PostToolUse", t(2), session=session, tool_name="Bash",
+                     tool_use_id=tuid, duration_ms=5)]
+
+    def test_surrogate_in_a_read_field_is_counted_unreadable_and_the_run_continues(self):
+        for sur in (self.LO, self.MID, self.HI):
+            cases = {
+                "tool_use_id": [line("PreToolUse", t(1), tool_name="Bash",
+                                     tool_use_id="bad" + sur)],
+                "tool_use_id_post": [line("PostToolUse", t(1), tool_name="Bash",
+                                          tool_use_id="bad" + sur, duration_ms=1)],
+                "prompt_id": [line("PreToolUse", t(1), tool_name="Bash",
+                                   tool_use_id="toolu_bad", prompt="p" + sur)],
+                "agent_id_on_tool": [line("PreToolUse", t(1), tool_name="Bash",
+                                          tool_use_id="toolu_bad", scope="subagent",
+                                          agent_id="ag" + sur)],
+                "agent_id_on_start": [line("SubagentStart", t(1), scope="subagent",
+                                           agent_id="ag" + sur, agent_type="Explore")],
+                "agent_id_on_stop": [line("SubagentStop", t(1), scope="subagent",
+                                          agent_id="ag" + sur, agent_type="Explore")],
+                "tool_name": [line("PreToolUse", t(1), tool_name="B" + sur,
+                                   tool_use_id="toolu_bad")],
+                "agent_type_on_start": [line("SubagentStart", t(1), scope="subagent",
+                                             agent_id="ag", agent_type="Ex" + sur)],
+                "agent_type_on_tool": [line("PreToolUse", t(1), tool_name="Bash",
+                                            tool_use_id="toolu_bad", agent_type="x" + sur)],
+                "input_subagent_type": [line("PreToolUse", t(1), tool_name="Agent",
+                                             tool_use_id="toolu_bad",
+                                             input={"subagent_type": "Ex" + sur})],
+            }
+            for name, bad in cases.items():
+                with self.subTest(field=name, code=hex(ord(sur))):
+                    # Two sessions: the bad line is in A, B is untouched.
+                    lines = bad + self.tool_pair("toolu_ok", session=B)
+                    spans, c = run(lines)
+                    self.assertEqual(c["lines_unreadable"], 1)
+                    self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
+                    self.assertIn(sid(B, "tool", "toolu_ok"), {s["spanId"] for s in spans})
+
+    def test_surrogate_in_a_field_that_is_never_read_is_unaffected(self):
+        lines = self.tool_pair("toolu_ok", input={"command": "x" + self.LO, "n": [self.HI]},
+                               error="e" + self.MID, cwd="c" + self.LO,
+                               agent_transcript_path="p" + self.HI)
+        spans, c = run(lines)
+        self.assertEqual(c["lines_unreadable"], 0)
+        self.assertEqual(len(spans), 2)
+        self.assertIn(sid(A, "tool", "toolu_ok"), {s["spanId"] for s in spans})
+        raw = convert.serialize(spans)
+        self.assertTrue(raw.isascii())
+
+    def test_surrogate_in_an_ignored_event_is_still_ignored(self):
+        spans, c = run([line("UserPromptSubmit", t(1), prompt_id="p" + self.LO)])
+        self.assertEqual((spans, c["events_ignored"], c["lines_unreadable"]), ([], 1, 0))
+
+    def test_two_session_cli_run_exits_zero_and_writes_the_other_session(self):
+        data = b"\n".join(
+            [line("PreToolUse", t(1), tool_name="Bash", tool_use_id="bad" + self.LO,
+                  prompt="p" + self.HI)]
+            + self.tool_pair("toolu_a", session=A) + self.tool_pair("toolu_b", session=B))
+        self.assertTrue(data.isascii())
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.jsonl")
+            out = os.path.join(tmp, "out.json")
+            with open(src, "wb") as handle:
+                handle.write(data)
+            buf, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                code = cli.main(["convert", src, "--out", out])
+            self.assertEqual((code, err.getvalue()), (0, ""))
+            result = json.loads(buf.getvalue())
+            self.assertEqual(result["lines_unreadable"], 1)
+            self.assertEqual(result["spans_written"], 4)
+            with open(out, encoding="ascii") as handle:
+                spans = json.load(handle)
+            self.assertEqual({s["traceId"] for s in spans},
+                             {A.replace("-", ""), B.replace("-", "")})
+
+
 class Privacy(Base):
     def test_canaries_absent_from_output_bytes(self):
         raw = convert.serialize(self.spans)

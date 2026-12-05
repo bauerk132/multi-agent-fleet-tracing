@@ -106,6 +106,16 @@ def safe_text(value, limit=MAX_NAME_CHARS):
     )
 
 
+# A JSON escape such as \ud800 decodes to a lone surrogate, which cannot be
+# encoded to UTF-8 (span ids hash their inputs). The pattern is a raw string,
+# so no surrogate character is written in this file.
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _has_surrogate(*values):
+    return any(isinstance(v, str) and _SURROGATE_RE.search(v) for v in values)
+
+
 def _is_num(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value \
         and value not in (float("inf"), float("-inf"))
@@ -148,6 +158,13 @@ def _parse_line(raw):
         return None
     if event not in EVENTS:
         return "ignored"
+    inp = obj.get("input")
+    sub_type = inp.get("subagent_type") if isinstance(inp, dict) else None
+    # Only the fields this converter reads are checked; any other field may
+    # hold anything and is never touched.
+    if _has_surrogate(obj.get("prompt_id"), obj.get("agent_id"), obj.get("agent_type"),
+                      obj.get("tool_use_id"), obj.get("tool_name"), sub_type):
+        return None
     rec = {
         "event": event,
         "sid": sid.lower(),
