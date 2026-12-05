@@ -747,6 +747,76 @@ class Duplicates(Base):
         self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
 
 
+class GuardPins(unittest.TestCase):
+    """HOOKLOG-TST-3-6: five guards in convert.py that no other test reached."""
+
+    def test_main_scope_tool_with_agent_id_stays_under_its_turn(self):
+        # convert.py: `first["scope"] == "subagent"` in the tool grouping.
+        kw = dict(tool_name="Bash", tool_use_id="toolu_m", scope="main", agent_id="ag_main")
+        spans, _ = run([line("PreToolUse", t(1), **kw),
+                        line("PostToolUse", t(2), duration_ms=500, **kw)])
+        self.assertEqual(tool(spans, A, "toolu_m")["parentSpanId"],
+                         turn(spans, A, "p1")["spanId"])
+        self.assertEqual([s["attributes"]["agent.role"] for s in spans], ["main", "main"])
+        with self.assertRaises(KeyError):
+            agent(spans, A, "ag_main")
+
+    def test_pre_and_post_with_different_prompt_ids_take_the_pres_turn(self):
+        # convert.py: `turn = (p and p["prompt_id"]) or (q and q["prompt_id"])`.
+        kw = dict(tool_name="Bash", tool_use_id="toolu_t")
+        spans, _ = run([line("PreToolUse", t(1), prompt="p1", **kw),
+                        line("PostToolUse", t(2), prompt="p2", duration_ms=500, **kw)])
+        self.assertEqual(tool(spans, A, "toolu_t")["parentSpanId"],
+                         turn(spans, A, "p1")["spanId"])
+        with self.assertRaises(KeyError):
+            turn(spans, A, "p2")
+
+    def test_empty_string_prompt_id_is_a_null_prompt(self):
+        # convert.py: `isinstance(prompt_id, str) and obj.get("prompt_id")`.
+        # An empty prompt_id is counted and joins turn "0", like a null one.
+        spans, c = run([
+            line("PreToolUse", t(1), prompt="", tool_name="Bash", tool_use_id="toolu_e"),
+            line("SubagentStart", t(2), prompt="", scope="subagent",
+                 agent_id="ag_e", agent_type="Explore"),
+        ])
+        self.assertEqual(c["null_prompt_lines"], 2)
+        self.assertEqual(turn(spans, A, "")["attributes"]["turn.id"], "0")
+        self.assertEqual(agent(spans, A, "ag_e")["attributes"]["turn.id"], "0")
+        self.assertEqual(agent(spans, A, "ag_e")["parentSpanId"], turn(spans, A, "")["spanId"])
+        self.assertEqual(
+            sorted(s["attributes"]["turn.id"] for s in spans if s["name"] == "agent.run"),
+            ["0", "0"])
+
+    def test_empty_string_agent_id_is_unreadable_for_start_and_stop(self):
+        # convert.py: `isinstance(agent_id, str) and obj.get("agent_id")`.
+        # A tool line that names an empty agent_id stays a main-agent tool.
+        spans, c = run([
+            line("SubagentStart", t(1), scope="subagent", agent_id="", agent_type="Explore"),
+            line("SubagentStop", t(2), scope="subagent", agent_id="", agent_type="Explore"),
+            line("PreToolUse", t(3), scope="subagent", agent_id="",
+                 tool_name="Bash", tool_use_id="toolu_a"),
+        ])
+        self.assertEqual(c["lines_unreadable"], 2)
+        self.assertEqual(c["lines_used"], 1)
+        self.assertEqual(len([s for s in spans if s["attributes"]["agent.role"] != "main"]), 0)
+        self.assertEqual(tool(spans, A, "toolu_a")["parentSpanId"],
+                         turn(spans, A, "p1")["spanId"])
+
+    def test_same_ts_tie_break_ignores_key_order(self):
+        # convert.py: `json.dumps(obj, sort_keys=True)` in the record sort key.
+        # Two conflicting lines at one instant: the winner is chosen by content
+        # (tool_name "A" < "B"), not by how each line happens to order its keys.
+        head = [("event", "PreToolUse"), ("session_id", A), ("ts", t(2)),
+                ("tool_use_id", "toolu_k"), ("prompt_id", "p1")]
+        b_line = json.dumps(dict(head + [("tool_name", "B")])).encode()
+        a_line = json.dumps(dict([("tool_name", "A")] + head)).encode()
+        self.assertLess(b_line, a_line)  # unsorted dumps would make "B" win
+        for order in ([b_line, a_line], [a_line, b_line]):
+            spans, c = run(order)
+            self.assertEqual(c["conflicting_duplicates"], 1)
+            self.assertEqual(tool(spans, A, "toolu_k")["attributes"]["gen_ai.tool.name"], "A")
+
+
 class SessionFilterCase(unittest.TestCase):
     """HOOKLOG-TST-2-6: --session is case-insensitive.
 
