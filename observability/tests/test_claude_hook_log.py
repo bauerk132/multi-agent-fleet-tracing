@@ -106,6 +106,10 @@ class FixtureShape(Base):
         self.assertEqual(c["role_fallbacks"], 1)
         self.assertEqual(c["tool_name_unsafe"], 1)
         self.assertGreater(c["inputs_not_carried"], 0)
+        self.assertEqual((c["lines_read"], c["lines_used"], c["lines_other_sessions"]),
+                         (70, 62, 0))
+        self.assertEqual((c["durations_ignored"], c["tool_name_missing"],
+                          c["tool_use_id_unsafe"]), (0, 0, 0))
 
     def test_two_traces_ids_and_session_attr(self):
         self.assertEqual({s["traceId"] for s in self.spans},
@@ -1368,6 +1372,155 @@ class LargeInputTime(unittest.TestCase):
                               agent_type="T%d" % k))
         elapsed = self.timed(lines)
         self.assertLess(elapsed, self.LIMIT_S, elapsed)
+
+
+IDENTITY_BUCKETS = ("lines_unreadable", "events_ignored", "duplicate_lines",
+                    "conflicting_duplicates", "lines_other_sessions", "lines_used")
+
+
+class CounterIdentity(unittest.TestCase):
+    """F-1: every input line lands in exactly one line-level bucket."""
+
+    def mixed_lines(self):
+        sur = json.loads('"\\ud800"')
+        pre = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_1")
+        pre_b = line("PreToolUse", t(1), session=B, tool_name="Bash", tool_use_id="toolu_b")
+        ag = dict(scope="subagent", agent_id="ag1", agent_type="Explore")
+        return [
+            b"", b"   ", b"{oops", b"[1]",                              # 4 unreadable
+            line("PreToolUse", t(1), tool_name="Bash", tool_use_id="bad" + sur),  # unreadable
+            line("UserPromptSubmit", t(0)),                              # ignored
+            line("UserPromptSubmit", t(0), session=B),                   # ignored (B)
+            pre, pre, pre,                                               # 1 used + 2 duplicates
+            line("PreToolUse", t(5), tool_name="Bash", tool_use_id="toolu_1"),  # conflict
+            line("PostToolUse", t(2), tool_name="Bash", tool_use_id="toolu_1",
+                 duration_ms=-1),                                        # used, duration ignored
+            line("PreToolUse", t(3), tool_use_id="toolu_noname"),        # used, name missing
+            line("PreToolUse", t(3), tool_name="bad name", tool_use_id="toolu bad"),  # used
+            line("SubagentStart", t(1), **ag),                           # used
+            line("SubagentStop", t(2), **ag),                            # used
+            line("SubagentStop", t(3), **ag),                            # conflict
+            line("SubagentStop", t(4), scope="subagent", agent_id="ag2", agent_type=""),  # used
+            pre_b, pre_b,                                                # other session x2
+            line("PostToolUse", t(2), session=B, tool_name="Bash", tool_use_id="toolu_b"),
+            line("PostToolUse", t(9), session=B, tool_name="Bash", tool_use_id="toolu_b"),
+        ]
+
+    def check(self, c, lines):
+        self.assertEqual(c["lines_read"], len(lines))
+        self.assertEqual(sum(c[k] for k in IDENTITY_BUCKETS), c["lines_read"], c)
+
+    def test_every_bucket_is_hit_and_the_identity_holds_without_a_session_filter(self):
+        lines = self.mixed_lines()
+        spans, c = run(lines)
+        self.check(c, lines)
+        self.assertEqual(
+            {k: c[k] for k in IDENTITY_BUCKETS},
+            {"lines_unreadable": 5, "events_ignored": 2, "duplicate_lines": 3,
+             "conflicting_duplicates": 3, "lines_other_sessions": 0, "lines_used": 9})
+        self.assertEqual(c["lines_read"], 22)
+
+    def test_every_bucket_is_hit_and_the_identity_holds_with_a_session_filter(self):
+        lines = self.mixed_lines()
+        for wanted in (A, A.upper(), B):
+            spans, c = run(lines, session=wanted)
+            self.check(c, lines)
+        spans, c = run(lines, session=A)
+        self.assertEqual(
+            {k: c[k] for k in IDENTITY_BUCKETS},
+            {"lines_unreadable": 5, "events_ignored": 2, "duplicate_lines": 2,
+             "conflicting_duplicates": 2, "lines_other_sessions": 4, "lines_used": 7})
+        spans, c = run(lines, session=B)
+        self.assertEqual(
+            {k: c[k] for k in IDENTITY_BUCKETS},
+            {"lines_unreadable": 5, "events_ignored": 2, "duplicate_lines": 1,
+             "conflicting_duplicates": 1, "lines_other_sessions": 11, "lines_used": 2})
+        self.assertEqual(c["lines_read"], 22)
+
+    def test_a_session_that_matches_nothing_still_accounts_for_every_line(self):
+        lines = self.mixed_lines()
+        _, c = run(lines, session="99999999-2222-4333-8444-555555555559")
+        self.check(c, lines)
+        self.assertEqual(c["lines_used"], 0)
+
+    def test_identity_through_the_cli_with_blank_lines_and_both_sessions(self):
+        lines = self.mixed_lines()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.jsonl")
+            with open(src, "wb") as handle:
+                handle.write(b"\n".join(lines) + b"\n")
+            for number, extra in enumerate(([], ["--session", A], ["--session", B.upper()])):
+                out = os.path.join(tmp, "out%d.json" % number)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = cli.main(["convert", src, "--out", out] + extra)
+                self.assertEqual(code, 0)
+                c = json.loads(buf.getvalue())
+                self.assertEqual(c["lines_read"], len(lines))
+                self.assertEqual(sum(c[k] for k in IDENTITY_BUCKETS), len(lines), c)
+
+    def test_identity_on_the_two_fixtures_and_the_stress_file(self):
+        for files in ([FIX1, FIX2], [FIX1], [STRESS]):
+            lines = read_lines(*files)
+            for session in (None, A, B):
+                _, c = run(lines, session=session)
+                self.check(c, lines)
+
+    def test_identity_survives_shuffling(self):
+        lines = self.mixed_lines()
+        want = run(lines)[1]
+        for seed in range(6):
+            random.Random(seed).shuffle(lines)
+            self.assertEqual(run(lines)[1], want)
+
+    def test_field_level_counters_are_not_part_of_the_identity(self):
+        _, c = run(self.mixed_lines())
+        self.assertEqual((c["durations_ignored"], c["tool_name_missing"],
+                          c["tool_name_unsafe"], c["tool_use_id_unsafe"]), (1, 1, 1, 1))
+
+
+class MissingVersusUnsafeNames(unittest.TestCase):
+    """HOOKLOG-HON-2-8 and F-1: a missing tool_name is not an unsafe one."""
+
+    def counts(self, lines):
+        spans, c = run(lines)
+        return spans, (c["tool_name_missing"], c["tool_name_unsafe"])
+
+    def test_missing_null_and_empty_names_are_counted_as_missing(self):
+        for extra in ({}, {"tool_name": None}, {"tool_name": ""}, {"tool_name": 7}):
+            with self.subTest(extra=extra):
+                spans, got = self.counts(
+                    [line("PostToolUse", t(2), tool_use_id="toolu_n", **extra)])
+                self.assertEqual(got, (1, 0))
+                self.assertNotIn("gen_ai.tool.name", tool(spans, A, "toolu_n")["attributes"])
+
+    def test_unsafe_names_are_counted_as_unsafe_not_missing(self):
+        for name in ("a b", "x" * 129, "C:\\x", "sk-abc", "a@b.com"):
+            with self.subTest(name=name):
+                spans, got = self.counts(
+                    [line("PostToolUse", t(2), tool_name=name, tool_use_id="toolu_n")])
+                self.assertEqual(got, (0, 1))
+
+    def test_a_name_on_either_line_is_not_missing(self):
+        for first, second in (("Bash", None), (None, "Bash")):
+            with self.subTest(first=first):
+                spans, got = self.counts([
+                    line("PreToolUse", t(1), tool_name=first, tool_use_id="toolu_n"),
+                    line("PostToolUse", t(2), tool_name=second, tool_use_id="toolu_n")])
+                self.assertEqual(got, (0, 0))
+                self.assertEqual(tool(spans, A, "toolu_n")["attributes"]["gen_ai.tool.name"],
+                                 "Bash")
+
+    def test_unsafe_tool_use_id_is_counted_and_the_call_id_omitted(self):
+        for tuid in ("toolu bad", "t" * 257, "-leading", "a\x01b"):
+            with self.subTest(tuid=tuid):
+                spans, c = run([line("PreToolUse", t(1), tool_name="Bash", tool_use_id=tuid)])
+                self.assertEqual(c["tool_use_id_unsafe"], 1)
+                tools = [s for s in spans if s["name"] == "tool.exec"]
+                self.assertEqual(len(tools), 1)
+                self.assertNotIn("gen_ai.tool.call.id", tools[0]["attributes"])
+        _, c = run([line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_ok")])
+        self.assertEqual(c["tool_use_id_unsafe"], 0)
 
 
 if __name__ == "__main__":

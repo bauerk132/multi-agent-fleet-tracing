@@ -55,19 +55,28 @@ TOOL_EVENTS = frozenset({"PreToolUse", "PostToolUse", "PostToolUseFailure"})
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
+# Line-level counters put every physical input line in exactly one bucket:
+#   lines_read == lines_unreadable + events_ignored + duplicate_lines
+#                 + conflicting_duplicates + lines_other_sessions + lines_used
+# The rest describe a field or a span, not a line, and are outside that sum.
 COUNTER_NAMES = (
     "conflicting_duplicates",
     "duplicate_lines",
     "durations_ignored",
     "events_ignored",
     "inputs_not_carried",
+    "lines_other_sessions",
+    "lines_read",
     "lines_unreadable",
+    "lines_used",
     "null_prompt_lines",
     "parent_ambiguous",
     "parent_inferred",
     "parent_unmatched",
     "role_fallbacks",
+    "tool_name_missing",
     "tool_name_unsafe",
+    "tool_use_id_unsafe",
     "trailing_stops",
 )
 
@@ -403,6 +412,7 @@ def convert_lines(lines, session=None):
     seen = set()
     by_session = {}
     for raw in lines:
+        counters["lines_read"] += 1
         rec = _parse_line(raw)
         if rec is None:
             counters["lines_unreadable"] += 1
@@ -411,6 +421,7 @@ def convert_lines(lines, session=None):
             counters["events_ignored"] += 1
             continue
         if wanted is not None and rec["sid"] != wanted:
+            counters["lines_other_sessions"] += 1
             continue
         if raw in seen:
             counters["duplicate_lines"] += 1
@@ -446,6 +457,8 @@ def _convert_session(sid, records, counters):
                   {"PostToolUse", "PostToolUseFailure"})
     start = _group(records, counters, lambda r: r["agent_id"], {"SubagentStart"})
     stop = _group(records, counters, lambda r: r["agent_id"], {"SubagentStop"})
+    # Every kept record feeds one span; the rest were counted as conflicts.
+    counters["lines_used"] += len(pre) + len(post) + len(start) + len(stop)
 
     # ---- tools -------------------------------------------------------
     tools = {}
@@ -604,12 +617,16 @@ def _convert_session(sid, records, counters):
         agent = agents.get(t["agent_id"]) if t["agent_id"] else None
         role = agent["role"] if agent else "main"
         a = attrs(role, t["turn"])
-        if t["name"] is not None and safe_text(t["name"]):
+        if t["name"] is None:
+            counters["tool_name_missing"] += 1
+        elif safe_text(t["name"]):
             a["gen_ai.tool.name"] = t["name"]
         else:
             counters["tool_name_unsafe"] += 1
         if safe_text(tuid, 256):
             a["gen_ai.tool.call.id"] = tuid
+        else:
+            counters["tool_use_id_unsafe"] += 1
         if etype:
             a["error.type"] = etype
         span = {

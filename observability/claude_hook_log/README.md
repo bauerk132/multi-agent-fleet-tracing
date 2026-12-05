@@ -39,19 +39,38 @@ except `no_spans` (exit 1). Bad arguments print `error: invalid arguments` (exit
 
 ## Counters
 
-All integers, printed on success:
+All integers, printed on success. Each counter is **line-level** (it counts
+input lines), or **field-level** (it counts a field or a span on a line that
+was otherwise used).
 
-- `conflicting_duplicates`: extra differing Pre, Post, Start or Stop lines; the earliest is kept.
-- `duplicate_lines`: byte-identical lines collapsed.
-- `durations_ignored`: a `duration_ms` that is not a number from 0 to 1e10 (negative, string, bool, list, dict, NaN, infinity, too big). The line stays readable and the Post is handled as if `duration_ms` were absent: the span starts at the Pre, or has `start-missing` with no Pre. `null` or absent is not counted.
-- `events_ignored`: string events outside the five mapped hook events.
-- `inputs_not_carried`: lines with an `input` field (dropped).
-- `lines_unreadable`: not a JSON object, a non-string `event`, non-UUID `session_id`, bad timestamp, or a missing `tool_use_id` or `agent_id`.
-- `null_prompt_lines`: null `prompt_id`; joins turn `turn.id="0"`.
-- `parent_ambiguous`, `parent_inferred`, `parent_unmatched`: subagent parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
-- `role_fallbacks`: subagent role reduced to `subagent`.
-- `tool_name_unsafe`: tool name failed the safe-text check; `gen_ai.tool.name` omitted.
-- `trailing_stops`: any SubagentStop with no Start, typed or not. A typed one loses its type: its role is `subagent`.
+Line-level counters put every physical input line in exactly one bucket, blank
+lines included:
+
+```
+lines_read == lines_unreadable + events_ignored + duplicate_lines
+              + conflicting_duplicates + lines_other_sessions + lines_used
+```
+
+A line is tested in this order and takes the first bucket that fits:
+unreadable, ignored event, other session (only with `--session`), exact
+duplicate, then used or conflicting duplicate.
+
+- `lines_read` (line-level): every physical line of every input, blank ones too.
+- `lines_unreadable` (line-level): not a JSON object, a non-string `event`, non-UUID `session_id`, bad timestamp, a missing `tool_use_id` (tool events) or `agent_id` (Start and Stop), or a lone surrogate in `tool_use_id`, `prompt_id`, `agent_id`, `tool_name`, `agent_type` or `input.subagent_type`.
+- `events_ignored` (line-level): string events outside the five mapped hook events.
+- `lines_other_sessions` (line-level): readable, mapped lines dropped by `--session`.
+- `duplicate_lines` (line-level): byte-identical lines collapsed.
+- `conflicting_duplicates` (line-level): extra differing Pre, Post, Start or Stop lines for one id; the earliest is kept.
+- `lines_used` (line-level): lines that fed a span, one per kept Pre, Post, Start or Stop.
+- `durations_ignored` (field-level): a `duration_ms` that is not a number from 0 to 1e10 (negative, string, bool, list, dict, NaN, infinity, too big). The line stays readable and is handled as if `duration_ms` were absent: a Post starts at its Pre, or has `start-missing` with no Pre. `null` or absent is not counted.
+- `inputs_not_carried` (field-level): used or conflicting lines with an `input` field (dropped).
+- `null_prompt_lines` (field-level): null `prompt_id`; joins turn `turn.id="0"`.
+- `parent_ambiguous`, `parent_inferred`, `parent_unmatched` (span-level, one per subagent with a Start): parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
+- `role_fallbacks` (span-level): subagent role reduced to `subagent`.
+- `tool_name_missing` (span-level): no `tool_name` (absent, null, empty or not a string) on the Pre or the Post; `gen_ai.tool.name` omitted.
+- `tool_name_unsafe` (span-level): a tool name was present but failed the safe-text check; `gen_ai.tool.name` omitted.
+- `tool_use_id_unsafe` (span-level): the `tool_use_id` failed the safe-text check (up to 256 characters); `gen_ai.tool.call.id` omitted. The span is still written.
+- `trailing_stops` (span-level): any SubagentStop with no Start, typed or not. A typed one loses its type: its role is `subagent`.
 
 ## Privacy
 
