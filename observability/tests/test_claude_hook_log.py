@@ -603,6 +603,75 @@ class ParentCycleGuard(unittest.TestCase):
         self.assertEqual(len(docs), 1)
 
 
+class LassoCycle(unittest.TestCase):
+    """HOOKLOG-TST-2-4: a chain that leads into a loop it is not part of.
+
+    X was launched by a call made by Y, and Y and Z launch each other. The walk
+    from X never returns to X, so only the loop guard ends it. Each run is a
+    child process with a timeout, so a regression to an endless loop fails the
+    test instead of hanging the suite.
+    """
+
+    TIMEOUT_S = 20
+
+    def in_child(self, code, payload):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code], cwd=ROOT, input=json.dumps(payload),
+            capture_output=True, text=True, timeout=self.TIMEOUT_S)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        return json.loads(proc.stdout)
+
+    def test_withdraw_cyclic_parents_ends_and_withdraws_the_whole_lasso(self):
+        matches = {"X": ["t_y2", "parent-inferred"], "Y": ["t_z", "parent-inferred"],
+                   "Z": ["t_y", "parent-inferred"], "W": ["t_w", "parent-inferred"],
+                   "V": [None, "parent-ambiguous"]}
+        call_caller = {"t_y2": "Y", "t_z": "Z", "t_y": "Y", "t_w": None}
+        code = ("import json, sys\n"
+                "from claude_hook_log import convert\n"
+                "d = json.load(sys.stdin)\n"
+                "m = {k: tuple(v) for k, v in d['matches'].items()}\n"
+                "r = convert.withdraw_cyclic_parents(m, d['call_caller'])\n"
+                "print(json.dumps({k: list(v) for k, v in r.items()}))\n")
+        got = self.in_child(code, {"matches": matches, "call_caller": call_caller})
+        unmatched = [None, "parent-unmatched"]
+        self.assertEqual(got["X"], unmatched)
+        self.assertEqual(got["Y"], unmatched)
+        self.assertEqual(got["Z"], unmatched)
+        self.assertEqual(got["W"], ["t_w", "parent-inferred"])      # unrelated, kept
+        self.assertEqual(got["V"], [None, "parent-ambiguous"])      # not inferred, kept
+
+    def test_convert_withdraws_every_inference_of_a_lasso(self):
+        def call(tuid, caller, wanted):
+            return line("PreToolUse", t(1), tool_name="Agent", tool_use_id=tuid,
+                        scope="subagent", agent_id=caller, agent_type="x",
+                        input={"subagent_type": wanted})
+
+        def start(aid, typ):
+            return line("SubagentStart", t(1, 300), scope="subagent", agent_id=aid,
+                        agent_type=typ)
+
+        lines = [
+            call("t_y2", "Y", "TX"),   # made by Y, launches X
+            call("t_z", "Z", "TY"),    # made by Z, launches Y
+            call("t_y", "Y", "TZ"),    # made by Y, launches Z
+            start("X", "TX"), start("Y", "TY"), start("Z", "TZ"),
+        ]
+        code = ("import json, sys\n"
+                "from claude_hook_log import convert\n"
+                "lines = [l.encode() for l in json.load(sys.stdin)]\n"
+                "spans, c = convert.convert_lines(lines)\n"
+                "print(json.dumps({'c': c, 'spans': spans}))\n")
+        got = self.in_child(code, [raw.decode() for raw in lines])
+        c = got["c"]
+        self.assertEqual((c["parent_inferred"], c["parent_unmatched"], c["parent_ambiguous"]),
+                         (0, 3, 0))
+        for aid in ("X", "Y", "Z"):
+            span = next(s for s in got["spans"] if s["spanId"] == sid(A, "agent", aid))
+            self.assertEqual(span["parentSpanId"], sid(A, "turn", "p1"))
+            self.assertEqual(span["attributes"]["observation.completeness"],
+                             "end-missing+parent-unmatched")
+
+
 class Duplicates(Base):
     def test_exact_duplicate_collapses(self):
         one = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_d")
@@ -676,6 +745,56 @@ class Duplicates(Base):
     def test_session_filter(self):
         spans, _ = run(self.lines, session=B.upper())
         self.assertEqual({s["traceId"] for s in spans}, {B.replace("-", "")})
+
+
+class SessionFilterCase(unittest.TestCase):
+    """HOOKLOG-TST-2-6: --session is case-insensitive.
+
+    The session has letters A-F, so upper() differs from the lowercase
+    session_id on the lines; B in the shared tests is all digits and cannot
+    tell the difference.
+    """
+
+    S = "abcdef12-3456-4abc-8def-0123456789ab"
+    OTHER = "fedcba98-7654-4fed-8cba-9876543210ba"
+
+    def lines(self, sid_on_lines):
+        return [
+            line("PreToolUse", t(1), session=sid_on_lines, tool_name="Bash",
+                 tool_use_id="toolu_s"),
+            line("PostToolUse", t(2), session=sid_on_lines, tool_name="Bash",
+                 tool_use_id="toolu_s", duration_ms=5),
+            line("PreToolUse", t(1), session=self.OTHER, tool_name="Bash",
+                 tool_use_id="toolu_o"),
+        ]
+
+    def test_uppercase_session_matches_lowercase_lines(self):
+        self.assertNotEqual(self.S, self.S.upper())
+        for wanted in (self.S.upper(), self.S, self.S[:8].upper() + self.S[8:]):
+            with self.subTest(wanted=wanted):
+                spans, c = run(self.lines(self.S), session=wanted)
+                self.assertEqual({s["traceId"] for s in spans}, {self.S.replace("-", "")})
+                self.assertEqual(len(spans), 2)
+
+    def test_lowercase_session_matches_uppercase_lines(self):
+        spans, c = run(self.lines(self.S.upper()), session=self.S)
+        self.assertEqual({s["traceId"] for s in spans}, {self.S.replace("-", "")})
+        self.assertEqual(len(spans), 2)
+
+    def test_uppercase_session_through_the_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.jsonl")
+            out = os.path.join(tmp, "out.json")
+            with open(src, "wb") as handle:
+                handle.write(b"\n".join(self.lines(self.S)) + b"\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli.main(["convert", src, "--session", self.S.upper(), "--out", out])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(buf.getvalue())["spans_written"], 2)
+            with open(out, encoding="ascii") as handle:
+                spans = json.load(handle)
+            self.assertEqual({s["traceId"] for s in spans}, {self.S.replace("-", "")})
 
 
 class MalformedLines(unittest.TestCase):
@@ -1162,9 +1281,37 @@ class CliRefusals(unittest.TestCase):
             self.assertIn("| `internal_error` |", h.read())
 
     def test_usage_error_is_fixed_text(self):
-        code, out, err = self.call(["convert", "CANARY_INPUT_7f3a"])
-        self.assertEqual(code, 2)
-        self.assertNotIn("CANARY", out + err)
+        # HOOKLOG-TST-2-5: argparse's own messages echo the offending value
+        # ("unrecognized arguments: --bad=...", "invalid choice: ..."), so these
+        # fail if the _Parser.error override is removed. A missing --out alone
+        # echoes nothing and proves nothing.
+        marker = "CANARY_ARG_%s" % os.urandom(4).hex()
+        cases = {
+            "unknown flag with =": ["convert", FIX1, "--out", self.out, "--bad=" + marker],
+            "unknown flag, separate value": ["convert", FIX1, "--out", self.out,
+                                             "--bad", marker],
+            "unknown subcommand": [marker],
+            "unknown subcommand with flags": [marker, "--out", self.out],
+            "unknown top-level flag": ["--bad=" + marker, "convert", FIX1, "--out", self.out],
+        }
+        for name, argv in cases.items():
+            with self.subTest(case=name):
+                code, out, err = self.call(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(err, "error: invalid arguments\n")
+                self.assertNotIn(marker, out + err)
+                self.assertEqual(out, "")
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_usage_error_from_the_real_command_line_is_fixed_text(self):
+        marker = "CANARY_ARG_%s" % os.urandom(4).hex()
+        for argv in (["convert", FIX1, "--out", self.out, "--bad=" + marker], [marker]):
+            proc = subprocess.run(
+                [sys.executable, "-B", "-m", "claude_hook_log"] + argv, cwd=ROOT,
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stderr, "error: invalid arguments\n")
+            self.assertNotIn(marker, proc.stdout + proc.stderr)
 
 
 # ---- HOOKLOG-SEC-1-4 / F-2: conversion time is linear-ish, output unchanged -------

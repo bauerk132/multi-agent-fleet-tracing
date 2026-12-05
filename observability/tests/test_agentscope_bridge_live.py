@@ -901,14 +901,11 @@ class LiveHookLogBridgeTests(unittest.TestCase):
         for span in spans:
             span["attributes"]["observation.source"] = "otel-export"
         with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
-            try:
-                deliver_snapshot(
-                    self.conn, hook_log_raw(spans), "copilot",
-                    "http://127.0.0.1:8765", "fake-token", live=True,
-                )
-            except BridgeError as exc:
-                self.assertNotIn("producer claude-code", str(exc))
-        self.assertLessEqual(send.call_count, 1)
+            deliver_snapshot(
+                self.conn, hook_log_raw(spans), "copilot",
+                "http://127.0.0.1:8765", "fake-token", live=True,
+            )
+        self.assertEqual(send.call_count, 1)
 
     def test_hook_log_llm_call_refused(self):
         spans = hook_log_spans()
