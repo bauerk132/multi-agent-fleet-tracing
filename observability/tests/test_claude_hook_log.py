@@ -1138,6 +1138,28 @@ class CliRefusals(unittest.TestCase):
         with mock.patch.object(cli, "MAX_OUTPUT_BYTES", 10):
             self.assertRefused(["convert", FIX1, "--out", self.out], "output_too_large")
 
+    def test_output_cap_boundary_exactly_at_the_cap_is_written(self):
+        # HOOKLOG-TST-3-7: `len(raw) > MAX_OUTPUT_BYTES` refuses only above the cap.
+        probe_out = os.path.join(self.tmp, "probe.json")
+        code, _, _ = self.call(["convert", FIX1, "--out", probe_out])
+        self.assertEqual(code, 0)
+        size = os.path.getsize(probe_out)
+        os.remove(probe_out)
+        with mock.patch.object(cli, "MAX_OUTPUT_BYTES", size):
+            code, out, _ = self.call(["convert", FIX1, "--out", self.out])
+        self.assertEqual(code, 0)
+        self.assertEqual(os.path.getsize(self.out), size)
+        self.assertNotIn("error", json.loads(out))
+
+    def test_output_cap_boundary_one_byte_over_the_cap_is_refused(self):
+        probe_out = os.path.join(self.tmp, "probe.json")
+        code, _, _ = self.call(["convert", FIX1, "--out", probe_out])
+        self.assertEqual(code, 0)
+        size = os.path.getsize(probe_out)
+        os.remove(probe_out)
+        with mock.patch.object(cli, "MAX_OUTPUT_BYTES", size - 1):
+            self.assertRefused(["convert", FIX1, "--out", self.out], "output_too_large")
+
     def test_output_unwritable(self):
         out = os.path.join(self.tmp, "no_such_dir", "out.json")
         code, stdout, _ = self.call(["convert", FIX1, "--out", out])
