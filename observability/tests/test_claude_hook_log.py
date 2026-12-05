@@ -1455,6 +1455,32 @@ class WithdrawAgainstNaiveOracle(unittest.TestCase):
                              naive_withdraw(matches, calls), (trial, matches, calls))
 
 
+class WithdrawCyclicParentsTime(unittest.TestCase):
+    """HOOKLOG-TST-3-2: withdraw_cyclic_parents walks every chain once.
+
+    Called directly on a leaf-first chain (a0's call is made by a1, a1's by
+    a2, ... the last by nobody). Measured on the development machine at
+    10,000 agents: about 0.01 s as written (the whole test); 12.2 s with the
+    shared verdict lookup removed (`elif node in looping`), and 12.8 s when
+    only `looping[aid]` is cached. The bound is 100x the first and a
+    twelfth of the others, so it fails only on quadratic work.
+    """
+
+    AGENTS = 10_000
+    LIMIT_S = 1.0
+
+    def test_leaf_first_chain_is_walked_once(self):
+        import time
+        n = self.AGENTS
+        matches = {"a%d" % i: ("t%d" % i, "parent-inferred") for i in range(n)}
+        callers = {"t%d" % i: ("a%d" % (i + 1) if i + 1 < n else None) for i in range(n)}
+        started = time.perf_counter()
+        result = convert.withdraw_cyclic_parents(matches, callers)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(result, matches)
+        self.assertLess(elapsed, self.LIMIT_S, elapsed)
+
+
 class LargeInputTime(unittest.TestCase):
     """HOOKLOG-SEC-1-4 / F-2: 16,000 crafted lines were 38 s before the fix.
 
