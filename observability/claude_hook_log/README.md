@@ -50,7 +50,7 @@ All integers, printed on success:
 - `parent_ambiguous`, `parent_inferred`, `parent_unmatched`: subagent parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
 - `role_fallbacks`: subagent role reduced to `subagent`.
 - `tool_name_unsafe`: tool name failed the safe-text check; `gen_ai.tool.name` omitted.
-- `trailing_stops`: untyped SubagentStop with no Start.
+- `trailing_stops`: any SubagentStop with no Start, typed or not. A typed one loses its type: its role is `subagent`.
 
 ## Privacy
 

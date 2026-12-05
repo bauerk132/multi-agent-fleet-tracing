@@ -333,8 +333,11 @@ with `+`, for example `end-missing+start-missing`. The values are:
   are the earliest and latest of its events.
 - `end-missing`: a Pre with no Post, or a subagent with no Stop. The
   end is empty and the status is `unknown`.
-- `start-missing`: a Post with no Pre, or a Stop with no Start. The
-  start is `ts - duration_ms` when that exists, otherwise empty.
+- `start-missing`: a Post with neither a Pre nor a usable `duration_ms`
+  (a Post with no Pre but a usable `duration_ms` starts at
+  `ts - duration_ms` and gets no label), or a subagent whose Start is
+  missing (a Stop with no Start, or a subagent known only from its tool
+  lines). The start is empty.
 - `parent-inferred`: the subagent's parent edge matched exactly one
   Agent tool call in both directions.
 - `parent-ambiguous`: more than one Agent call could be the parent.
