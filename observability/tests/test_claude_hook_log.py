@@ -1831,6 +1831,36 @@ class StopWithoutStartTurn(unittest.TestCase):
             spans, _c = run(lines)
             self.assertEqual(agent(spans, A, "agS")["parentSpanId"], sid(A, "turn", "p1"))
 
+    def test_the_earliest_tool_tie_breaks_for_every_agent_whatever_the_set_order(self):
+        # HOOKLOG-TST-4-1 (r5): tool spans are built by iterating a set, so a
+        # single tie is broken by hash order half the time and a one-agent
+        # test passes under a broken tie-break on some seeds. Many agents each
+        # tie two tools at one instant (smaller tool_use_id on p1, larger on
+        # p2); a broken tie-break picks wrong for about half of them on any
+        # seed, so every agent must still land on p1.
+        prefixes = ("a", "toolu_", "zz", "t-", "Q", "x_y_", "m", "K9")
+        lines = [
+            line("PreToolUse", t(1), prompt="p1", tool_name="Bash", tool_use_id="m1"),
+            line("PreToolUse", t(2), prompt="p2", tool_name="Bash", tool_use_id="m2"),
+        ]
+        agents_seen = []
+        for number in range(32):
+            aid = "ag%02d" % number
+            agents_seen.append(aid)
+            stem = prefixes[number % len(prefixes)] + "%02d" % ((number * 7) % 32)
+            sub = dict(scope="subagent", agent_id=aid, agent_type="Explore")
+            lines.append(line("PreToolUse", t(5), prompt="p2", tool_name="Read",
+                              tool_use_id=stem + "_b", **sub))
+            lines.append(line("PreToolUse", t(5), prompt="p1", tool_name="Read",
+                              tool_use_id=stem + "_a", **sub))
+            lines.append(line("SubagentStop", t(9), prompt="p2", **sub))
+        spans, c = run(lines)
+        self.assertEqual(c["trailing_stops"], 32)
+        for aid in agents_seen:
+            with self.subTest(agent=aid):
+                self.assertEqual(agent(spans, A, aid)["parentSpanId"],
+                                 sid(A, "turn", "p1"))
+
     def test_a_stop_with_no_tools_takes_its_own_prompt_id(self):
         spans, _ = run([
             line("PreToolUse", t(1), prompt="p1", tool_name="Bash", tool_use_id="m1"),
