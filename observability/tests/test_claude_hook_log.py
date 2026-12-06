@@ -105,7 +105,7 @@ class FixtureShape(Base):
         self.assertEqual(c["parent_unmatched"], 1)
         self.assertEqual(c["role_fallbacks"], 1)
         self.assertEqual(c["tool_name_unsafe"], 1)
-        self.assertGreater(c["inputs_not_carried"], 0)
+        self.assertEqual(c["inputs_not_carried"], 47)
         self.assertEqual((c["lines_read"], c["lines_used"], c["lines_other_sessions"]),
                          (70, 62, 0))
         self.assertEqual((c["durations_ignored"], c["tool_name_missing"],
@@ -1764,6 +1764,81 @@ class CounterIdentity(unittest.TestCase):
         self.assertEqual((c["durations_ignored"], c["tool_name_missing"],
                           c["tool_name_unsafe"], c["tool_use_id_unsafe"]), (1, 1, 1, 1))
 
+    def test_inputs_not_carried_is_exact_and_not_part_of_the_identity(self):
+        # HOOKLOG-TST-4-2: the mixed lines carry no `input` key; add three
+        # that do (one null) plus a byte-identical repeat that must not count.
+        extra = [
+            line("PreToolUse", t(20), tool_name="Bash", tool_use_id="toolu_i1",
+                 input={"command": "x"}),
+            line("PostToolUse", t(21), tool_name="Bash", tool_use_id="toolu_i1",
+                 input=None),
+            line("SubagentStart", t(22), scope="subagent", agent_id="agi",
+                 agent_type="Explore", input={"subagent_type": "Explore"}),
+        ]
+        lines = self.mixed_lines() + extra + [extra[0]]
+        _, c = run(lines)
+        self.assertEqual(c["inputs_not_carried"], 3)
+        self.check(c, lines)
+        _, base = run(self.mixed_lines())
+        self.assertEqual(base["inputs_not_carried"], 0)
+
+
+class StopWithoutStartTurn(unittest.TestCase):
+    """HOOKLOG-TST-4-1: a stop with no Start joins its earliest tool's turn."""
+
+    def build(self, prefix, count):
+        ids = ["%s%02d" % (prefix, i) for i in range(count)]
+        sub = dict(scope="subagent", agent_id="agS", agent_type="Explore")
+        lines = [
+            line("PreToolUse", t(1), prompt="p1", tool_name="Bash", tool_use_id="main_p1"),
+            line("PreToolUse", t(30), prompt="p2", tool_name="Bash", tool_use_id="main_p2"),
+        ]
+        # The earliest subagent tool is on p1; every other one is later, on p2.
+        lines.append(line("PreToolUse", t(5), prompt="p1", tool_name="Read",
+                          tool_use_id=ids[-1], **sub))
+        for number, tuid in enumerate(ids[:-1]):
+            lines.append(line("PreToolUse", t(10 + number), prompt="p2",
+                              tool_name="Read", tool_use_id=tuid, **sub))
+        lines.append(line("SubagentStop", t(50), prompt="p2", **sub))
+        return lines
+
+    def test_the_stop_takes_the_turn_of_its_earliest_tool_not_its_own(self):
+        # Set iteration order varies with the hash seed and the ids, so try
+        # several id sets; the earliest tool is never first by construction.
+        for prefix in ("a", "toolu_", "zz", "t-", "Q", "x_y_"):
+            with self.subTest(prefix=prefix):
+                spans, c = run(self.build(prefix, 16))
+                self.assertEqual(c["trailing_stops"], 1)
+                got = agent(spans, A, "agS")
+                self.assertEqual(got["attributes"]["observation.completeness"],
+                                 "start-missing")
+                self.assertEqual(got["parentSpanId"], sid(A, "turn", "p1"))
+                self.assertIn(sid(A, "turn", "p2"), {s["spanId"] for s in spans})
+                self.assertEqual(got["attributes"]["turn.id"],
+                                 turn(spans, A, "p1")["attributes"]["turn.id"])
+
+    def test_the_earliest_tool_ties_break_on_tool_use_id(self):
+        sub = dict(scope="subagent", agent_id="agS", agent_type="Explore")
+        lines = [
+            line("PreToolUse", t(1), prompt="p1", tool_name="Bash", tool_use_id="m1"),
+            line("PreToolUse", t(2), prompt="p2", tool_name="Bash", tool_use_id="m2"),
+            line("PreToolUse", t(5), prompt="p2", tool_name="Read", tool_use_id="b", **sub),
+            line("PreToolUse", t(5), prompt="p1", tool_name="Read", tool_use_id="a", **sub),
+            line("SubagentStop", t(9), prompt="p2", **sub),
+        ]
+        for seed in range(4):
+            random.Random(seed).shuffle(lines)
+            spans, _c = run(lines)
+            self.assertEqual(agent(spans, A, "agS")["parentSpanId"], sid(A, "turn", "p1"))
+
+    def test_a_stop_with_no_tools_takes_its_own_prompt_id(self):
+        spans, _ = run([
+            line("PreToolUse", t(1), prompt="p1", tool_name="Bash", tool_use_id="m1"),
+            line("SubagentStop", t(9), prompt="p2", scope="subagent", agent_id="agS",
+                 agent_type="Explore"),
+        ])
+        self.assertEqual(agent(spans, A, "agS")["parentSpanId"], sid(A, "turn", "p2"))
+
 
 class MissingVersusUnsafeNames(unittest.TestCase):
     """HOOKLOG-HON-2-8 and F-1: a missing tool_name is not an unsafe one."""
@@ -1796,6 +1871,15 @@ class MissingVersusUnsafeNames(unittest.TestCase):
                 self.assertEqual(got, (0, 0))
                 self.assertEqual(tool(spans, A, "toolu_n")["attributes"]["gen_ai.tool.name"],
                                  "Bash")
+
+    def test_the_pre_name_wins_over_the_post_name(self):
+        # HOOKLOG-TST-4-3: both safe and different; the Pre's is used.
+        spans, got = self.counts([
+            line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_n"),
+            line("PostToolUse", t(2), tool_name="Read", tool_use_id="toolu_n")])
+        self.assertEqual(got, (0, 0))
+        self.assertEqual(tool(spans, A, "toolu_n")["attributes"]["gen_ai.tool.name"],
+                         "Bash")
 
     def test_unsafe_tool_use_id_is_counted_and_the_call_id_omitted(self):
         for tuid in ("toolu bad", "t" * 257, "-leading", "a\x01b"):
