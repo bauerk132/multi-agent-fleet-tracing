@@ -377,7 +377,14 @@ carried.
   timestamps. Turn and subagent times come from hook timestamps.
 - No tokens, cost or model.
 - No session-end signal. Re-importing a session that has grown makes a
-  second AgentScope run. The Fleet ledger records `span_conflict` and
-  keeps the first write. Import only sessions that are closed.
+  second AgentScope run. The Fleet ledger keeps the first write of every
+  span and records one note per span of the second import: `duplicate_span`
+  for a span that is unchanged, `span_conflict` for one that changed.
+  Growth by new turns only (new spans, every old span unchanged) records
+  `duplicate_span` for the old spans and no conflict. A turn that gains a
+  tool, or a subagent that gains its Stop (and the turn above it, whose end
+  moves), records `span_conflict` for each changed span, and the ledger
+  keeps the older version of it. Checked on synthetic input with the real
+  converter and ledger. Import only sessions that are closed.
 - Parallel subagents of the same type stay `parent-ambiguous` until
   the hook logs a native link.
