@@ -925,6 +925,85 @@ class LiveHookLogBridgeTests(unittest.TestCase):
             )
         self.assertEqual(send.call_count, 1)
 
+    # HOOKLOG-TST-5-1: the gate and the JSONL parse must decode the same way.
+    # Mutants (each in a temp copy): M1 `errors="ignore"` in the parse, M2 in
+    # the shared helper, M3 in the gate.
+    @staticmethod
+    def jsonl(*spans):
+        return b"\n".join(json.dumps(span, sort_keys=True).encode("utf-8") for span in spans)
+
+    def test_the_helper_keeps_a_replacement_character_for_an_invalid_byte(self):
+        self.assertEqual(bridge._decode_jsonl_snapshot(b"a\xffb"), "a�b")
+        self.assertEqual(bridge._decode_jsonl_snapshot(b"hook-\xfflog"), "hook-�log")
+        self.assertNotEqual(bridge._decode_jsonl_snapshot(b"hook-\xfflog"), "hook-log")
+
+    def test_an_invalid_byte_inside_the_source_value_is_not_read_as_hook_log(self):
+        raw = self.jsonl(hook_log_spans()[0]).replace(b'"hook-log"', b'"hook-\xfflog"')
+        self.assertIn(b"hook-\xfflog", raw)
+        self.assertFalse(bridge._carries_hook_log_source(raw))
+        with patch.object(bridge, "_deliver_document") as send, \
+                patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(
+                    self.conn, raw, "copilot",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        # The parse refuses it as malformed metadata; the gate did not fire.
+        self.assertNotIn("hook-log spans are accepted only", str(caught.exception))
+
+    def parse_says_hook_log(self, raw):
+        """True if the JSONL parse reads a span whose observation.source is "hook-log".
+
+        Span validation and mapping are stubbed so the answer depends only on
+        how the parse decoded the bytes, not on whether the rest of the span
+        would later be refused.
+        """
+        with patch.object(bridge, "_validate_flat_spans"), \
+                patch.object(bridge, "map_spans",
+                             return_value={"documents": [], "dropped": []}):
+            kind, parsed, _docs, _norm = bridge._parse_source_snapshot(
+                raw, "claude-code", live=False, strict=False)
+        spans = parsed[0] if kind == "jsonl" else [parsed]
+        return any(isinstance(span, dict)
+                   and isinstance(span.get("attributes"), dict)
+                   and span["attributes"].get("observation.source") == "hook-log"
+                   for span in spans)
+
+    def test_the_gate_and_the_parse_agree_on_every_byte_variant(self):
+        root = hook_log_spans()[0]
+        child = hook_log_spans()[1]
+        line = self.jsonl(root)
+        marked = dict(root, attributes=dict(root["attributes"], **{"turn.id": "MARK"}))
+        bad_source = line.replace(b'"hook-log"', b'"hook-\xfflog"')
+        other = dict(child, attributes=dict(child["attributes"]))
+        other["attributes"]["observation.source"] = "otel-export"
+        cases = {
+            "clean": (line, True),
+            "invalid byte in the source value": (bad_source, False),
+            "invalid byte in another value":
+                (self.jsonl(marked).replace(b"MARK", b"a\xffb"), True),
+            "invalid byte before the line": (b"\xff\n" + line, True),
+            "invalid byte after the line": (line + b"\n\xff\n", True),
+            "invalid byte on its own line between spans":
+                (line + b"\n\xff\n" + self.jsonl(child), True),
+            "CRLF and an invalid byte": (b"\xff\r\n" + line + b"\r\n", True),
+            "CRLF with the invalid byte in the source value":
+                (bad_source + b"\r\n", False),
+            "good line next to a bad-source line":
+                (line + b"\n" + bad_source, True),
+            "bad-source line next to another source":
+                (self.jsonl(other) + b"\n" + bad_source, False),
+        }
+        for name, (raw, expected) in cases.items():
+            with self.subTest(case=name):
+                gate = bridge._carries_hook_log_source(raw)
+                parse = self.parse_says_hook_log(raw)
+                self.assertEqual(gate, parse)
+                self.assertEqual(gate, expected)
+
     def test_hook_log_otlp_attribute_refused_for_copilot_live(self):
         spans = []
         for span in hook_log_spans():
