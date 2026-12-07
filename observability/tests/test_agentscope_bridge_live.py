@@ -996,6 +996,16 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                 (line + b"\n" + bad_source, True),
             "bad-source line next to another source":
                 (self.jsonl(other) + b"\n" + bad_source, False),
+            # HOOKLOG-TST-6-1: a blank line is skipped, never the end of input.
+            "blank line first": (b"\n" + line, True),
+            "blank line between another source and hook-log":
+                (self.jsonl(other) + b"\n\n" + line, True),
+            "whitespace-only line between another source and hook-log":
+                (self.jsonl(other) + b"\n \t \n" + line, True),
+            "CRLF blank line between another source and hook-log":
+                (self.jsonl(other) + b"\r\n\r\n" + line + b"\r\n", True),
+            "blank line then bad-source line":
+                (self.jsonl(other) + b"\n\n" + bad_source, False),
         }
         for name, (raw, expected) in cases.items():
             with self.subTest(case=name):
@@ -1003,6 +1013,24 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                 parse = self.parse_says_hook_log(raw)
                 self.assertEqual(gate, parse)
                 self.assertEqual(gate, expected)
+
+    # HOOKLOG-TST-6-1: the gate skips blank lines (it must not stop at one).
+    # Mutant R14: `continue` to `break` on the blank-line skip in the gate.
+    def test_hook_log_line_after_a_blank_line_refused_for_copilot_live(self):
+        other = hook_log_spans()[1]
+        other["attributes"]["observation.source"] = "otel-export"
+        first = self.jsonl(other)
+        rest = self.jsonl(*hook_log_spans()[:2])
+        for name, blank in (
+            ("empty line", b"\n\n"),
+            ("whitespace-only line", b"\n \t \n"),
+            ("CRLF blank line", b"\r\n\r\n"),
+            ("several blank lines", b"\n\n\n \n\n"),
+        ):
+            with self.subTest(blank=name):
+                self.assertTrue(bridge._carries_hook_log_source(first + blank + rest))
+                text = self.assert_copilot_refused(first + blank + rest)
+                self.assertIn("hook-log spans are accepted only with producer claude-code", text)
 
     def test_hook_log_otlp_attribute_refused_for_copilot_live(self):
         spans = []
