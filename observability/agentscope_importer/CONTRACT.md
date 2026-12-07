@@ -372,8 +372,9 @@ seconds for the answer: a 30 s floor plus 1 s per 64 KiB of upload, capped
 at 10 minutes (the 16 MiB input cap gives about 286 s). Every readback GET
 keeps a 5 s timeout. AgentScope parses and stores the whole upload before
 it answers, so a large session can take longer than the old fixed 5 s: a
-live delivery of 5,001 spans (3.0 MB) took about 21 s and 10,000 spans
-(6.1 MB) about 31 s. A `server_unavailable` ("AgentScope transport
+live delivery of 5,001 spans (3.0 MB upload) answered after roughly 15 to
+20 s and 10,000 spans (6.1 MB) after roughly 30 to 40 s on one machine.
+A `server_unavailable` ("AgentScope transport
 failed") after a slow upload can mean the import completed anyway. The
 upload is retried, and the server deduplicates by the predicted ids, so
 delivering the same file again reports `already_imported` and is safe.
