@@ -704,6 +704,17 @@ class LassoCycle(unittest.TestCase):
 
 
 class Duplicates(Base):
+    def test_conflicting_duplicate_selects_earlier_timestamp_before_text(self):
+        earlier = line("PreToolUse", t(1), tool_name="Zulu", tool_use_id="x")
+        later = line("PreToolUse", t(2), tool_name="Alpha", tool_use_id="x")
+        self.assertLess(json.dumps(json.loads(later), sort_keys=True), json.dumps(json.loads(earlier), sort_keys=True))
+        for records in ([earlier, later], [later, earlier]):
+            spans, counters = run(records)
+            span = tool(spans, A, "x")
+            self.assertEqual(span["startTimeUnixNano"], ns_of(1))
+            self.assertEqual(span["attributes"]["gen_ai.tool.name"], "Zulu")
+            self.assertEqual(counters["conflicting_duplicates"], 1)
+
     def test_exact_duplicate_collapses(self):
         one = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_d")
         spans, c = run([one, one, one])
