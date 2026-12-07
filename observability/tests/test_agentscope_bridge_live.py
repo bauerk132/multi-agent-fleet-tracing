@@ -1006,6 +1006,15 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                 (self.jsonl(other) + b"\r\n\r\n" + line + b"\r\n", True),
             "blank line then bad-source line":
                 (self.jsonl(other) + b"\n\n" + bad_source, False),
+            # HOOKLOG-TST-6b-1: each line is stripped by str.strip() in both the
+            # gate and the parse. JSON tolerates only space, tab, CR and LF, so
+            # NBSP and \x1f tell a real strip from a no-op. The whole-text
+            # json.loads fails on all three, so the per-line path is the one used.
+            # Mutants: R14d (gate strip), R14d-parse (parse strip), R14d-both.
+            "NBSP-prefixed hook-log line": (b"\xc2\xa0" + line, True),
+            "x1f-prefixed hook-log line": (b"\x1f" + line, True),
+            "NBSP-prefixed hook-log line after another source":
+                (self.jsonl(other) + b"\n\xc2\xa0" + line, True),
         }
         for name, (raw, expected) in cases.items():
             with self.subTest(case=name):
