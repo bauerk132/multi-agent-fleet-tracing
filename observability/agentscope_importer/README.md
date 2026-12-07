@@ -100,9 +100,12 @@ python -m claude_hook_log convert <day1.jsonl> [<day2.jsonl> ...] [--session <uu
 python -m agentscope_importer deliver <out.json> --live --producer claude-code --data-dir <dir> --server http://127.0.0.1:<port>
 ```
 
-`--producer claude-code` is required for this source; the live gate refuses
-hook-log spans under any other producer, before any import or upload. See `CONTRACT.md` §9 for the gate
-rules, the span mapping and the known gaps.
+Live hook-log delivery requires `--producer claude-code`; the live gate
+refuses hook-log spans under any other producer before any ledger rows are
+written or any upload. The CLI can initialize the ledger file and schema
+before validation. Synthetic-only fixture delivery can use another supported
+producer such as `copilot`. See `CONTRACT.md` §9 for the gate rules, the span
+mapping and the known gaps.
 
 The import upload waits `min(600, 30 + len(body) / 65536)` seconds (a 30 s
 floor plus 1 s per 64 KiB, capped at 10 minutes); readback requests keep a

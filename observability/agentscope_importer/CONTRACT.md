@@ -305,7 +305,10 @@ becomes one AgentScope run.
 - The producer is `claude-code`. In live delivery no other producer is
   accepted for this source: a snapshot in which any span carries
   `observation.source = "hook-log"` is refused under any other producer
-  before any ledger write or upload, and the message names no value.
+  before any ledger rows are written or any upload, and the message names
+  no value. The CLI can initialize the ledger file and schema before
+  validation. Synthetic-only fixture delivery can use another supported
+  producer such as `copilot`.
 - Every span name is `agent.run` or `tool.exec`. Nothing else.
 - Every attribute key is one of these nine: `agent.name`, `agent.role`,
   `session.id`, `turn.id`, `observation.source`,
