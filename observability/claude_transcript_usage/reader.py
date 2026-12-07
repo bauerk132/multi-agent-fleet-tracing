@@ -825,65 +825,40 @@ def _open_parent(backend, path, stack, *, directory=False):
     return parents[-1], parts
 
 
-def _add_file(backend, parent, name, path, kind, agent_id, found, stack):
-    # Validate the first excess entry before reporting the count, preserving
-    # the established refusal precedence without retaining its handle.
-    if len(found) >= MAX_SUBAGENT_FILES:
-        with backend.file(parent, _child_name(name)):
-            raise ReaderError("too_many_files")
-    file = stack.enter_context(backend.file(parent, _child_name(name)))
-    found.append(_Input(path, kind, agent_id, file))
-
-
-def _agent_files(backend, directory, prefix, kind, found, counters, stack):
-    for name in sorted(backend.names(directory)):
-        _child_name(name)
-        match = _vocab.AGENT_FILE_RE.fullmatch(name)
-        if match is None:
-            counters["files_ignored_name"] += 1
-            continue
-        _add_file(backend, directory, name, prefix + (name,), kind, match.group(1), found, stack)
-
-
-def _subagent_inputs(backend, subagents_dir, counters, stack):
-    with contextlib.ExitStack() as directories:
-        root, parts = _open_parent(backend, subagents_dir, directories, directory=True)
-        return _collect_subagents(backend, root, parts, counters, stack)
-
-
-def _collect_subagents(backend, root, parts, counters, stack):
-    found = []
+def _visit_subagents(backend, root, parts, counters, visit):
+    """Discover afresh under checked handles; visit one opened file at a time."""
+    # Kind order matches the former global (kind, path) sort without retaining
+    # a selection or treating an earlier listing as permission to open a file.
     for name in sorted(backend.names(root)):
         _child_name(name)
         match = _vocab.AGENT_FILE_RE.fullmatch(name)
         if match is not None:
-            _add_file(backend, root, name, parts + (name,), "subagent", match.group(1), found, stack)
-        elif name == "workflows":
-            with backend.directory(root, name, optional=True) as workflows:
-                if workflows is None:
-                    counters["files_ignored_name"] += 1
-                    continue
-                _workflow_inputs(backend, workflows, parts + (name,), found, counters, stack)
-        else:
-            counters["files_ignored_name"] += 1
-    return found
-
-
-def _workflow_inputs(backend, workflows, prefix, found, counters, stack):
-    for name in sorted(backend.names(workflows)):
-        _child_name(name)
-        if _vocab.RUN_RE.fullmatch(name) is None:
+            visit(root, name, parts + (name,), "subagent", match.group(1))
+            continue
+        if name != "workflows":
             counters["files_ignored_name"] += 1
             continue
-        with backend.directory(workflows, name, optional=True) as run:
-            if run is None:
+        with backend.directory(root, name, optional=True) as workflows:
+            if workflows is None:
                 counters["files_ignored_name"] += 1
                 continue
-            _agent_files(backend, run, prefix + (name,), "workflow", found, counters, stack)
-
-
-def _order_files(files):
-    return sorted(files, key=lambda item: (item.kind, item.path))
+            for run_name in sorted(backend.names(workflows)):
+                _child_name(run_name)
+                if _vocab.RUN_RE.fullmatch(run_name) is None:
+                    counters["files_ignored_name"] += 1
+                    continue
+                with backend.directory(workflows, run_name, optional=True) as run:
+                    if run is None:
+                        counters["files_ignored_name"] += 1
+                        continue
+                    for file_name in sorted(backend.names(run)):
+                        _child_name(file_name)
+                        match = _vocab.AGENT_FILE_RE.fullmatch(file_name)
+                        if match is None:
+                            counters["files_ignored_name"] += 1
+                            continue
+                        visit(run, file_name, parts + (name, run_name, file_name),
+                              "workflow", match.group(1))
 
 
 # --- reading one file ---------------------------------------------------------------
@@ -946,56 +921,77 @@ def _read_file(item, session, counters, global_state):
 
 
 def read_session(session, transcript, subagents_dir=None):
-    """Read only from validated, pinned objects; failures have fixed codes."""
+    """Read from checked handles in two independent bounded passes."""
     session_id = _valid_uuid(session)
     if session_id is None:
         raise ReaderError("session_invalid")
     counters = {name: 0 for name in _vocab.COUNTER_NAMES}
     backend = _WindowsPaths() if os.name == "nt" else _PosixPaths
     try:
-        with contextlib.ExitStack() as stack:
-            with contextlib.ExitStack() as directories:
-                parent, parts = _open_parent(backend, transcript, directories)
-                file = stack.enter_context(backend.file(parent, _child_name(parts[-1])))
-                inputs = [_Input(parts, "main", None, file)]
+        with contextlib.ExitStack() as directories:
+            parent, parts = _open_parent(backend, transcript, directories)
+            # Advisory metadata only: stable over-limit selections fail before
+            # reading content. No identities or selections survive this pass.
+            advisory = {"count": 0, "total": 0, "large": False}
+            def check_metadata(parent, name, path, kind, agent_id):
+                with backend.file(parent, _child_name(name)) as file:
+                    if kind != "main":
+                        advisory["count"] += 1
+                        if advisory["count"] > MAX_SUBAGENT_FILES:
+                            raise ReaderError("too_many_files")
+                    advisory["large"] |= file.size > MAX_FILE_BYTES
+                    advisory["total"] += file.size
+            check_metadata(parent, parts[-1], parts, "main", None)
+            root, root_parts = (None, None)
             if subagents_dir is not None:
-                inputs.extend(_subagent_inputs(backend, subagents_dir, counters, stack))
-            for item in inputs:
-                if item.size > MAX_FILE_BYTES:
-                    raise ReaderError("file_too_large")
-            if sum(item.size for item in inputs) > MAX_TOTAL_BYTES:
+                root, root_parts = _open_parent(backend, subagents_dir, directories, directory=True)
+                _visit_subagents(backend, root, root_parts,
+                                 {name: 0 for name in _vocab.COUNTER_NAMES}, check_metadata)
+            if advisory["large"]:
+                raise ReaderError("file_too_large")
+            if advisory["total"] > MAX_TOTAL_BYTES:
                 raise ReaderError("input_too_large")
-            return _finish_session(session_id, counters, inputs)
+
+            groups = {}
+            total_bytes = [0]
+            records_kept = [0]
+            count = [0]
+            def consume(parent, name, path, kind, agent_id):
+                with backend.file(parent, _child_name(name)) as file:
+                    if kind != "main":
+                        count[0] += 1
+                        if count[0] > MAX_SUBAGENT_FILES:
+                            raise ReaderError("too_many_files")
+                    if file.size > MAX_FILE_BYTES:
+                        raise ReaderError("file_too_large")
+                    if total_bytes[0] + file.size > MAX_TOTAL_BYTES:
+                        raise ReaderError("input_too_large")
+                    item = _Input(path, kind, agent_id, file)
+                    state, kept, size = _read_file(item, session_id, counters, total_bytes)
+                    total_bytes[0] += size
+                    records_kept[0] += kept
+                    counters["files_read"] += 1
+                    if kind == "subagent":
+                        counters["files_subagent"] += 1
+                    elif kind == "workflow":
+                        counters["files_workflow"] += 1
+                    for key, file_group in state.groups.items():
+                        derived = _derive_prompt(file_group, state.tool_results, state.tool_invalid)
+                        target = groups.get(key)
+                        if target is None:
+                            target = _Group()
+                            groups[key] = target
+                            if len(groups) > MAX_ROWS:
+                                raise ReaderError("too_many_rows")
+                        target.merge_file_group(file_group, agent_id, derived)
+            consume(parent, parts[-1], parts, "main", None)
+            if root is not None:
+                _visit_subagents(backend, root, root_parts, counters, consume)
+            rows = [_finish_row(key, group, counters) for key, group in groups.items()]
+            counters["rows_written"] = len(rows)
+            return ReadResult(session_id, counters, rows, records_kept[0])
     except OSError:
         raise ReaderError("input_unreadable")
-
-
-def _finish_session(session_id, counters, inputs):
-    groups = {}
-    total_bytes = [0]
-    records_kept = 0
-    for item in _order_files(inputs):
-        state, kept, size = _read_file(item, session_id, counters, total_bytes)
-        total_bytes[0] += size
-        records_kept += kept
-        counters["files_read"] += 1
-        if item.kind == "subagent":
-            counters["files_subagent"] += 1
-        elif item.kind == "workflow":
-            counters["files_workflow"] += 1
-        for key, file_group in state.groups.items():
-            derived = _derive_prompt(file_group, state.tool_results, state.tool_invalid)
-            target = groups.get(key)
-            if target is None:
-                target = _Group()
-                groups[key] = target
-                if len(groups) > MAX_ROWS:
-                    raise ReaderError("too_many_rows")
-            target.merge_file_group(file_group, item.agent_id, derived)
-
-    rows = [_finish_row(key, group, counters) for key, group in groups.items()]
-    counters["rows_written"] = len(rows)
-    return ReadResult(session_id, counters, rows, records_kept)
 
 
 def _finish_row(key, group, counters):

@@ -392,15 +392,11 @@ class TestRows(unittest.TestCase):
         self.assertEqual(row["ts_ns"], calendar.timegm((2026, 12, 5, 9, 0, 5)) * 10 ** 9)
 
     def test_cross_file_owner_conflict(self):
-        for order in (False, True):
-            patcher = mock.patch.object(
-                reader, "_order_files", lambda files, rev=order: sorted(files, key=lambda i: (i.kind, i.path), reverse=rev))
-            with patcher:
-                result = read_fixture()
-            row = rows_by_key(result)[key_of(fx.M_CROSS_FILE)]
-            self.assertEqual((row["agent_id"], row["prompt_id"], row["prompt_id_basis"]), (None, None, None))
-            self.assertEqual(result.counters["rows_owner_conflict"], 1)
-            self.assertEqual(result.counters["rows_prompt_none"], 1)
+        result = read_fixture()
+        row = rows_by_key(result)[key_of(fx.M_CROSS_FILE)]
+        self.assertEqual((row["agent_id"], row["prompt_id"], row["prompt_id_basis"]), (None, None, None))
+        self.assertEqual(result.counters["rows_owner_conflict"], 1)
+        self.assertEqual(result.counters["rows_prompt_none"], 1)
 
     def test_agent_id_must_match_file_name(self):
         rows = rows_by_key(read_fixture())
@@ -1311,13 +1307,15 @@ class TestDeterminism(unittest.TestCase):
         with open(GOLDEN, "rb") as handle:
             self.assertEqual(bytes_of(read_fixture()), handle.read())
 
-    def test_reverse_file_order(self):
-        baseline = bytes_of(read_fixture())
-        with mock.patch.object(reader, "_order_files",
-                               lambda files: sorted(files, key=lambda i: (i.kind, i.path), reverse=True)):
-            self.assertEqual(bytes_of(read_fixture()), baseline)
-        with mock.patch.object(reader, "_order_files", lambda files: sorted(files, key=lambda i: i.path)):
-            self.assertEqual(bytes_of(read_fixture()), baseline)
+    def test_discovery_order_is_main_flat_then_workflows(self):
+        visited = []
+        original = reader._read_file
+        def record(item, *args):
+            visited.append(item.kind)
+            return original(item, *args)
+        with mock.patch.object(reader, "_read_file", side_effect=record):
+            read_fixture()
+        self.assertEqual(visited, ["main", "subagent", "workflow"])
 
     def test_lines_of_each_response_group_permuted(self):
         baseline = bytes_of(read_fixture())
@@ -1649,12 +1647,14 @@ class TestPaths(unittest.TestCase):
         with open(target_file, "wb") as handle:
             handle.write(jl(usr(P[1]), asst("msg_a")))
         kinds = []
+        scenarios = []
 
         # 1. main transcript is a symlink
         link_main = os.path.join(root, SID + ".jsonl")
         kind = make_link(link_main, target_file, False)
         if kind:
             kinds.append(kind)
+            scenarios.append("main file")
             self.assertEqual(refusal_code(lambda: reader.read_session(SID, link_main)), "input_not_regular")
 
         # 2. an agent file is a symlink
@@ -1667,6 +1667,7 @@ class TestPaths(unittest.TestCase):
         kind = make_link(os.path.join(sub, "agent-aaa.jsonl"), target_file, False)
         if kind:
             kinds.append(kind)
+            scenarios.append("agent file")
             self.assertEqual(refusal_code(lambda: reader.read_session(SID, real_main_file, sub)), "input_not_regular")
 
         # 3. the --subagents-dir itself, 4. workflows, 5. a run directory (symlink or junction)
@@ -1674,18 +1675,21 @@ class TestPaths(unittest.TestCase):
         kind = make_link(link_sub, target_dir, True)
         if kind:
             kinds.append(kind)
+            scenarios.append("subagent directory")
             self.assertEqual(refusal_code(lambda: reader.read_session(SID, real_main_file, link_sub)), "input_not_regular")
         sub2 = os.path.join(root, "sub2")
         os.makedirs(sub2)
         kind = make_link(os.path.join(sub2, "workflows"), target_dir, True)
         if kind:
             kinds.append(kind)
+            scenarios.append("workflows directory")
             self.assertEqual(refusal_code(lambda: reader.read_session(SID, real_main_file, sub2)), "input_not_regular")
         sub3 = os.path.join(root, "sub3")
         os.makedirs(os.path.join(sub3, "workflows"))
         kind = make_link(os.path.join(sub3, "workflows", "run1"), target_dir, True)
         if kind:
             kinds.append(kind)
+            scenarios.append("run directory")
             self.assertEqual(refusal_code(lambda: reader.read_session(SID, real_main_file, sub3)), "input_not_regular")
         # A link with an ignored name is never followed and is only counted.
         sub4 = os.path.join(root, "sub4")
@@ -1695,6 +1699,8 @@ class TestPaths(unittest.TestCase):
             result = reader.read_session(SID, real_main_file, sub4)
             self.assertEqual(result.counters["files_ignored_name"], 1)
 
+        print("test_reparse_points_refused scenarios exercised: " +
+              (", ".join(scenarios) if scenarios else "none"), file=sys.stderr, flush=True)
         if not kinds:
             reason = ("cannot create a symlink or junction here (Windows needs Developer Mode or an elevated "
                       "token for symlinks, and mklink /J failed); OS limit, not a product limit")
@@ -1865,46 +1871,151 @@ class TestSafeFinalOpen(unittest.TestCase):
         for name in ("", ".", "..", "a/b", "a\x00b") + (("a\\b",) if os.name == "nt" else ()):
             self.assertEqual(refusal_code(lambda: reader._child_name(name)), "input_unreadable")
 
-    def test_reservations_close_on_success_and_preflight_refusal(self):
-        events = []
+    def test_two_pass_handles_and_nested_refusal_cleanup(self):
+        for fail in (False, True):
+            with self.subTest(later_refusal=fail):
+                main_parent, root, workflows, run = (object() for _ in range(4))
+                events = []
+                run_visits = [0]
+                class Backend:
+                    @staticmethod
+                    def anchor(path):
+                        handle = main_parent if path == "main" else root
+                        return contextlib.nullcontext(handle), (() if path == "sub" else ("main",))
+                    @staticmethod
+                    def names(handle):
+                        events.append(("names", handle))
+                        if handle is root:
+                            return ["workflows", "agent-flat.jsonl"]
+                        if handle is workflows:
+                            return ["run1"]
+                        if handle is run:
+                            run_visits[0] += 1
+                            if fail and run_visits[0] == 2:
+                                raise reader.ReaderError("input_unreadable")
+                            return ["agent-nested.jsonl"]
+                        raise AssertionError("unexpected listed object")
+                    @staticmethod
+                    @contextlib.contextmanager
+                    def directory(parent, name, *, optional=False):
+                        events.append(("directory", parent, name))
+                        handle = {(root, "workflows"): workflows, (workflows, "run1"): run}[(parent, name)]
+                        try:
+                            yield handle
+                        finally:
+                            events.append(("directory-close", handle))
+                    @staticmethod
+                    @contextlib.contextmanager
+                    def file(parent, name):
+                        self.assertIn((parent, name), ((main_parent, "main"), (root, "agent-flat.jsonl"),
+                                                      (run, "agent-nested.jsonl")))
+                        token = object()
+                        events.append(("file", parent, name, token))
+                        @contextlib.contextmanager
+                        def stream():
+                            events.append(("stream", token))
+                            try:
+                                yield io.BytesIO(b"synthetic\n")
+                            finally:
+                                events.append(("stream-close", token))
+                        try:
+                            yield SimpleNamespace(size=10, stream=stream)
+                        finally:
+                            events.append(("file-close", token))
+                backend_name = "_WindowsPaths" if os.name == "nt" else "_PosixPaths"
+                with mock.patch.object(reader, backend_name, Backend, create=True):
+                    if fail:
+                        self.assertEqual(refusal_code(lambda: reader.read_session(SID, "main", "sub")), "input_unreadable")
+                    else:
+                        reader.read_session(SID, "main", "sub")
+                opens = [e for e in events if e[0] == "file"]
+                expected = [(main_parent, "main"), (root, "agent-flat.jsonl"),
+                            (run, "agent-nested.jsonl"), (main_parent, "main"),
+                            (root, "agent-flat.jsonl")]
+                if not fail:
+                    expected.append((run, "agent-nested.jsonl"))
+                self.assertEqual([(e[1], e[2]) for e in opens], expected)
+                self.assertGreaterEqual(events.count(("names", root)), 2)
+                self.assertIn(("names", workflows), events)
+                self.assertIn(("names", run), events)
+                self.assertIn(("directory", root, "workflows"), events)
+                self.assertIn(("directory", workflows, "run1"), events)
+                self.assertEqual(events.count(("directory-close", run)), 2)
+                self.assertEqual(events.count(("directory-close", workflows)), 2)
+                for index, event in enumerate(opens):
+                    token = event[3]
+                    self.assertEqual(events.count(("file-close", token)), 1)
+                    streamed = index >= 3
+                    self.assertEqual(events.count(("stream", token)), int(streamed))
+                    self.assertEqual(events.count(("stream-close", token)), int(streamed))
+                    if streamed:
+                        self.assertLess(events.index(("stream-close", token)), events.index(("file-close", token)))
 
-        class Backend:
-            @staticmethod
-            def anchor(path):
-                @contextlib.contextmanager
-                def root():
-                    events.append("root-open")
-                    try:
-                        yield "root"
-                    finally:
-                        events.append("root-close")
-                return root(), ("main",)
+    def test_two_thousand_candidates_bound_open_files_and_preflight_cap(self):
+        for over_cap in (False, True):
+            with self.subTest(over_cap=over_cap):
+                main_parent, root = object(), object()
+                names = ["agent-%04d.jsonl" % i for i in range(2000)]
+                active = peak = streams = 0
+                class Backend:
+                    @staticmethod
+                    def anchor(path):
+                        return contextlib.nullcontext(main_parent if path == "main" else root), (() if path == "sub" else ("main",))
+                    @staticmethod
+                    def names(handle):
+                        self.assertIs(handle, root)
+                        return names
+                    @staticmethod
+                    @contextlib.contextmanager
+                    def file(parent, name):
+                        nonlocal active, peak, streams
+                        self.assertIs(parent, main_parent if name == "main" else root)
+                        active += 1
+                        peak = max(peak, active)
+                        @contextlib.contextmanager
+                        def stream():
+                            nonlocal streams
+                            streams += 1
+                            yield io.BytesIO(b"")
+                        try:
+                            yield SimpleNamespace(size=1, stream=stream)
+                        finally:
+                            active -= 1
+                backend_name = "_WindowsPaths" if os.name == "nt" else "_PosixPaths"
+                with mock.patch.object(reader, backend_name, Backend, create=True):
+                    if over_cap:
+                        with mock.patch.object(reader, "MAX_TOTAL_BYTES", 2000):
+                            self.assertEqual(refusal_code(lambda: reader.read_session(SID, "main", "sub")), "input_too_large")
+                    else:
+                        reader.read_session(SID, "main", "sub")
+                self.assertEqual(peak, 1)
+                self.assertEqual(active, 0)
+                self.assertEqual(streams, 0 if over_cap else 2001)
 
-            @staticmethod
-            @contextlib.contextmanager
-            def file(parent, name):
-                events.append("file-open")
-                @contextlib.contextmanager
-                def stream():
-                    events.append("stream-open")
-                    try:
-                        yield io.BytesIO(jl())
-                    finally:
-                        events.append("stream-close")
-                try:
-                    yield SimpleNamespace(size=1, stream=stream)
-                finally:
-                    events.append("file-close")
-
-        backend_name = "_WindowsPaths" if os.name == "nt" else "_PosixPaths"
-        with mock.patch.object(reader, backend_name, Backend, create=True):
-            reader.read_session(SID, "main")
-            self.assertEqual(events, ["root-open", "file-open", "root-close",
-                                      "stream-open", "stream-close", "file-close"])
-            events.clear()
-            with mock.patch.object(reader, "MAX_FILE_BYTES", 0):
-                self.assertEqual(refusal_code(lambda: reader.read_session(SID, "main")), "file_too_large")
-            self.assertEqual(events, ["root-open", "file-open", "root-close", "file-close"])
+    def test_native_backend_checks_exact_directory_and_file_kinds(self):
+        root = make_tmp("kind_")
+        os.mkdir(os.path.join(root, "directory"))
+        with open(os.path.join(root, "file"), "wb") as handle:
+            handle.write(b"benign\n")
+        backend = reader._WindowsPaths() if os.name == "nt" else reader._PosixPaths
+        with contextlib.ExitStack() as stack:
+            parent, _ = reader._open_parent(backend, root, stack, directory=True)
+            with backend.directory(parent, "directory") as directory:
+                self.assertIsNotNone(directory)
+            with backend.file(parent, "file") as file:
+                self.assertEqual(file.size, 7)
+                with file.stream() as stream:
+                    self.assertEqual(stream.read(), b"benign\n")
+            with self.assertRaises(reader.ReaderError) as wrong_file:
+                with backend.file(parent, "directory"):
+                    pass
+            self.assertEqual(wrong_file.exception.code, "input_not_regular")
+            with self.assertRaises(reader.ReaderError) as wrong_directory:
+                with backend.directory(parent, "file"):
+                    pass
+            self.assertEqual(wrong_directory.exception.code, "input_not_regular")
+            with backend.directory(parent, "file", optional=True) as absent:
+                self.assertIsNone(absent)
 
     def test_dot_components_walk_open_parents(self):
         events = []

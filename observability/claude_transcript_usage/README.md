@@ -45,7 +45,7 @@ printed contains a path, an input value, an exception message or a traceback.
 | `no_rows` | Zero rows were kept (exit 1). |
 
 A line over 32 MiB is not a refusal: it is skipped and counted in `records_oversize`.
-Every cap is "at the cap passes, one over refuses".
+For the other caps, at the cap passes and one over refuses.
 
 ## Counters
 
@@ -125,8 +125,10 @@ object. Symbolic links and Windows reparse points in selected paths are refused.
 An open handle pins an object, not its contents: another writer can still alter its
 bytes during reading. The streaming limits remain enforced as bytes are read.
 
-The reader retains one handle per selected file until processing completes, up to
-one main file and 2,000 subagent files, plus transient directory and stream handles.
-Hosts with lower file descriptor or handle limits may refuse an otherwise valid
-selection with `input_unreadable`. Resource exhaustion also fails closed. POSIX no-follow, directory-relative open and descriptor-based enumeration support
-are required.
+The reader makes a metadata-only advisory pass, followed by an independent
+pass that re-enumerates and revalidates selections and reads each checked file
+handle immediately. It keeps the checked main parent and subagent root open,
+with only bounded transient directory and file handles. The advisory pass does
+not establish file identity across passes; streaming limits also cover growth.
+Resource exhaustion fails closed with `input_unreadable`. POSIX no-follow,
+directory-relative open and descriptor-based enumeration support are required.
