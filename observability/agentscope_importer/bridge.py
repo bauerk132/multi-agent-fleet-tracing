@@ -1080,7 +1080,7 @@ def _parse_source_snapshot(raw, producer, live=False, *, strict=False):
     }
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         parsed = None
     if isinstance(parsed, dict) and "schema_version" in parsed and "run" in parsed:
         document_bytes = canonical_bytes(parsed)
@@ -1120,7 +1120,7 @@ def _parse_source_snapshot(raw, producer, live=False, *, strict=False):
             continue
         try:
             spans.append(json.loads(line))
-        except ValueError:
+        except (ValueError, RecursionError):
             unreadable_lines += 1
     if live:
         spans = _normalize_live_records(spans, normalization)

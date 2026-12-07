@@ -156,6 +156,28 @@ class LiveBridgeTests(unittest.TestCase):
                     self.assertEqual(send.call_count, 1)
                     self.assertEqual(result["live_normalization"]["unreadable_lines"], 1)
 
+    def test_decoder_recursion_fallback_keeps_other_lines_readable(self):
+        normal = json.dumps(copilot_spans()[0])
+        raw = ("sentinel\n" + normal).encode()
+        real_loads = json.loads
+        for failing in ("whole", "line"):
+            def decode(value, *args, **kwargs):
+                if (failing == "whole" and value == raw.decode()) or (failing == "line" and value == "sentinel"):
+                    raise RecursionError("decoder double")
+                return real_loads(value, *args, **kwargs)
+            with self.subTest(failing=failing), patch.object(json, "loads", side_effect=decode):
+                self.assertIsInstance(bridge._carries_hook_log_source(raw), bool)
+                kind, parsed, docs, norm = bridge._parse_source_snapshot(raw, "copilot", live=True)
+                self.assertEqual((kind, parsed[1], norm["unreadable_lines"]), ("jsonl", 1, 1))
+                self.assertEqual(len(parsed[0]), 1)
+                self.assertEqual(len(docs), 1)
+                conn = ledger.open_ledger(":memory:")
+                try:
+                    receipt = bridge.import_bytes(conn, raw, "copilot")
+                    self.assertEqual(receipt["quality"], "partial")
+                finally:
+                    conn.close()
+
     def test_live_renames_copilot_names_and_counts_sanitized_attributes(self):
         kind, _, documents, normalization = bridge._parse_source_snapshot(
             json.dumps(copilot_spans()).encode(), "copilot", live=True

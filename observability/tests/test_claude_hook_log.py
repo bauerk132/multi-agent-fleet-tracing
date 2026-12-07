@@ -870,6 +870,31 @@ class SessionFilterCase(unittest.TestCase):
 class MalformedLines(unittest.TestCase):
     """HOOKLOG-SEC-1-1: one malformed line is counted, never a crash."""
 
+    def test_decoder_recursion_is_one_unreadable_converter_line(self):
+        good = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_test")
+        real_loads = json.loads
+        def decode(value, *args, **kwargs):
+            if value in ("sentinel", b"sentinel"):
+                raise RecursionError("decoder double")
+            return real_loads(value, *args, **kwargs)
+        with mock.patch.object(json, "loads", side_effect=decode):
+            spans, counters = run([b"sentinel", good])
+        self.assertEqual(counters["lines_unreadable"], 1)
+        self.assertEqual(counters["lines_used"], 1)
+        self.assertNotIn(b"sentinel", convert.serialize(spans))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "input.jsonl")
+            output = os.path.join(tmp, "out.json")
+            with open(source, "wb") as handle:
+                handle.write(b"sentinel\n" + good + b"\n")
+            stdout = io.StringIO()
+            with mock.patch.object(json, "loads", side_effect=decode), contextlib.redirect_stdout(stdout):
+                self.assertEqual(cli.main(["convert", source, "--out", output]), 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual((result["lines_unreadable"], result["lines_used"]), (1, 1))
+            with open(output, "rb") as handle:
+                self.assertNotIn(b"sentinel", handle.read())
+
     def test_non_string_event_is_unreadable(self):
         for event in ([], {}, ["a"], {"a": 1}, 7, 1.5, True, None):
             with self.subTest(event=event):
