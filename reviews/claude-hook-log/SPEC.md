@@ -1,7 +1,7 @@
 # Claude Code hook-log import — spec (rev 2, for Kyle)
 
-**Status:** Rev 2, **approved by Kyle 2026-12-04** for build. Not
-implemented. Rev 1 was reviewed by a Fable 5.2 (high) subagent,
+**Status:** Rev 2, **approved by Kyle 2026-12-04** for build, was
+implemented and reviewed at the pinned PR head. Rev 1 was reviewed by a Fable 5.2 (high) subagent,
 verdict REVISE. Each finding (R-01..R-11) is resolved below and
 listed in §9. Kyle decided §3.1 (MCP tool names): option A.
 **Branch:** `claude/claude-hook-log-import-2472a4` (fast-forwarded
@@ -183,8 +183,9 @@ outlives its parent tool span. The bridge and AgentScope accept that
 3. **Sessions span files; no session-end signal (R-07).** Pass every
    date file the session touches to one `convert`. The tool cannot
    tell a session is finished, so re-importing a grown session makes
-   a **second** AgentScope run, and the Fleet ledger records
-   `span_conflict` and keeps the first write. Import yesterday's and
+   a **second** AgentScope run. For repeated identities, the Fleet ledger
+   records `duplicate_span` for unchanged spans and `span_conflict` for
+   changed spans, keeping the first version. New spans get neither note. Import yesterday's and
    older files, or sessions you know are closed. `--session` selects
    one.
 4. **Input content is not visible** (commands, paths). Showing it
