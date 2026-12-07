@@ -1036,6 +1036,15 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                    and span["attributes"].get("observation.source") == "hook-log"
                    for span in spans)
 
+    def test_jsonl_blank_lines_are_not_counted_as_unreadable(self):
+        spans = hook_log_spans()[:2]
+        raw = self.jsonl(spans[0]) + b"\n\n \t \n" + self.jsonl(spans[1])
+        with patch.object(bridge, "_validate_flat_spans"), patch.object(bridge, "map_spans", return_value={"documents": [], "dropped": []}):
+            kind, parsed, _, normalization = bridge._parse_source_snapshot(raw, "claude-code", live=False, strict=False)
+        self.assertEqual(kind, "jsonl")
+        self.assertEqual(parsed[0], spans)
+        self.assertEqual((parsed[1], normalization["unreadable_lines"]), (0, 0))
+
     def test_the_gate_and_the_parse_agree_on_every_byte_variant(self):
         root = hook_log_spans()[0]
         child = hook_log_spans()[1]
