@@ -17,7 +17,7 @@ python -m agentscope_importer deliver <out.json> --live --producer claude-code -
 
 - Pass every date file a session touches in one call (sessions can cross midnight).
 - `--session` keeps one session. `--out` must not exist yet; the write is atomic.
-- Import only sessions that are closed. There is no session-end signal, and re-importing a session that has grown makes a second AgentScope run. See `agentscope_importer/CONTRACT.md` §9.
+- Before conversion, confirm that you have exited or finished the relevant Claude Code session and check that pending async logging has settled. If unsure the session has ended, defer delivery. File dates or a quiet file alone do not signal session end. Re-importing a grown session makes a second AgentScope run. See `agentscope_importer/CONTRACT.md` §9.
 
 ## Exit statuses and refusals
 
