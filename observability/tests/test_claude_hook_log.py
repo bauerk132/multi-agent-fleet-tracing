@@ -1242,6 +1242,17 @@ class CliRefusals(unittest.TestCase):
         self.assertRefused(["convert", os.path.join(self.tmp, "missing.jsonl"),
                             "--out", self.out], "input_unreadable")
 
+    def test_directory_and_denied_input_are_unreadable(self):
+        self.assertRefused(["convert", self.tmp, "--out", self.out], "input_unreadable")
+        path = os.path.join(self.tmp, "denied.jsonl")
+        real_open = open
+        def denied(name, *args, **kwargs):
+            if name == path:
+                raise PermissionError("denied")
+            return real_open(name, *args, **kwargs)
+        with mock.patch("builtins.open", side_effect=denied):
+            self.assertRefused(["convert", path, "--out", self.out], "input_unreadable")
+
     def test_output_exists_checked_before_reading(self):
         self.write("out.json", b"keep")
         code, out, _ = self.call(["convert", os.path.join(self.tmp, "missing.jsonl"),
