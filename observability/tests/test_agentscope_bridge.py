@@ -889,8 +889,8 @@ class BridgeTests(unittest.TestCase):
         run, spans, summary = readback_for(raw)
         for scenario, expected in (("missing", "server_unavailable"), ("unreachable", "server_unavailable"),
                                    ("auth", "authentication_failed"), ("bad_id", "readback_failed"),
-                                   ("bad_span", "readback_failed"), ("post_400", "rejected"),
-                                   ("post_500", "server_unavailable")):
+                                   ("bad_span", "readback_failed"), ("invalid_json", "readback_failed"),
+                                   ("post_400", "rejected"), ("post_500", "server_unavailable")):
             calls = []
             report = report_for(raw)
             if scenario == "bad_id": report["import_id"] = "wrong"
@@ -902,7 +902,7 @@ class BridgeTests(unittest.TestCase):
                       "/api/v1/runs/" + run["id"] + "/spans": changed_spans}
             class Response:
                 status = 200
-                def __init__(self, data): self.data = json.dumps(data).encode()
+                def __init__(self, data): self.data = data
                 def __enter__(self): return self
                 def __exit__(self, *args): return False
                 def read(self, size): return self.data[:size]
@@ -919,14 +919,17 @@ class BridgeTests(unittest.TestCase):
                         if scenario == "unreachable": raise TimeoutError("synthetic")
                         if scenario in ("missing", "auth"):
                             raise urllib.error.HTTPError(request.full_url, 404 if scenario == "missing" else 401, "error", {}, None)
-                    return Response(routes[path])
+                        if scenario == "invalid_json":
+                            return Response(b"not JSON")
+                    return Response(json.dumps(routes[path]).encode())
             with self.subTest(scenario=scenario), patch.object(bridge, "_opener", return_value=Opener()):
                 with self.assertRaises(BridgeError) as caught:
                     bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
                 self.assertEqual(caught.exception.outcome, expected)
                 self.assertEqual(sum(method == "POST" for method, _ in calls), 1)
                 if scenario.startswith("post_"): self.assertEqual(len(calls), 1)
-                if scenario in ("missing", "unreachable", "auth"): self.assertEqual(len(calls), 2)
+                if scenario in ("missing", "unreachable", "auth", "invalid_json"):
+                    self.assertEqual(len(calls), 2)
 
     def test_transport_does_not_retry_4xx_or_leak_token(self):
         class FakeOpener:
