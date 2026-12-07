@@ -373,17 +373,21 @@ exception does not extend to that path.
 `input.subagent_type` is read only to match parents. It is never
 carried.
 
-**Upload timeout.** The import upload POST waits `min(600, 30 + len(body) / 65536)`
-seconds for the answer: a 30 s floor plus 1 s per 64 KiB of upload, capped
-at 10 minutes (the 16 MiB input cap gives about 286 s). Every readback GET
-keeps a 5 s timeout. AgentScope parses and stores the whole upload before
-it answers, so a large session can take longer than the old fixed 5 s: a
-live delivery of 5,001 spans (3.0 MB upload) answered after roughly 15 to
-20 s and 10,000 spans (6.1 MB) after roughly 30 to 40 s on one machine.
-A `server_unavailable` ("AgentScope transport
-failed") after a slow upload can mean the import completed anyway. The
-upload is retried, and the server deduplicates by the predicted ids, so
-delivering the same file again reports `already_imported` and is safe.
+**Upload timeout and recovery.** The bridge sends one upload POST with a
+monotonic deadline of `min(600, 30 + len(body) / 65536)` seconds, including
+multipart framing: a 30 s floor plus 1 s per 64 KiB, capped at 10 minutes.
+A transport failure or timeout triggers one GET attempt for the predicted
+import report. If the persisted report, run detail, run summary and spans
+verify, the per-run outcome is `already_imported` with `verified: true`.
+Each GET attempt has a separate 5 s budget; permitted retries receive fresh
+budgets, and subsequent readbacks are not bounded by the POST deadline.
+After `server_unavailable`, the import may still complete later. A later
+identical delivery that verifies an existing import can report
+`already_imported`.
+
+Prior measurements on one machine: 4,998 spans (about 2.97 MB) took
+3.4–6.0 s for the POST and 11–16.5 s for the whole command; 10,000 spans
+(about 5.95 MB) took 7.0–11.4 s for the POST and 26–37 s end to end.
 
 **Known gaps (SPEC §5).**
 
