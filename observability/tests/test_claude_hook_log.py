@@ -298,6 +298,7 @@ class Status(Base):
                    duration_ms=5, is_interrupt=False, error="x")
         pre = line("PreToolUse", t(3), tool_name="Bash", tool_use_id="toolu_3")
         self.assertEqual(turn(run([ok, intr])[0], A, "p1")["status"], "cancelled")
+        self.assertEqual(turn(run([ok, intr])[0], A, "p1")["attributes"]["error.type"], "Cancelled")
         self.assertEqual(turn(run([ok, pre])[0], A, "p1")["status"], "unknown")
         self.assertEqual(turn(run([ok])[0], A, "p1")["status"], "ok")
         self.assertEqual(turn(run([ok, intr, err])[0], A, "p1")["status"]["code"], 2)
