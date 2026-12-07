@@ -1084,6 +1084,7 @@ class LiveHookLogBridgeTests(unittest.TestCase):
             # NBSP and \x1f tell a real strip from a no-op. The whole-text
             # json.loads fails on all three, so the per-line path is the one used.
             # Mutants: R14d (gate strip), R14d-parse (parse strip), R14d-both.
+            "NBSP-suffixed hook-log line": (line + "\u00a0".encode("utf-8"), True),
             "NBSP-prefixed hook-log line": (b"\xc2\xa0" + line, True),
             "x1f-prefixed hook-log line": (b"\x1f" + line, True),
             "NBSP-prefixed hook-log line after another source":
@@ -1095,6 +1096,14 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                 parse = self.parse_says_hook_log(raw)
                 self.assertEqual(gate, parse)
                 self.assertEqual(gate, expected)
+
+    def test_gate_decodes_normalized_suffixed_line(self):
+        line = self.jsonl(hook_log_spans()[0])
+        raw = line + "\u00a0".encode("utf-8")
+        real_loads = json.loads
+        with patch.object(bridge.json, "loads", wraps=real_loads) as loads:
+            self.assertTrue(bridge._carries_hook_log_source(raw))
+        self.assertEqual(loads.call_args_list[-1].args[0], line.decode("utf-8"))
 
     # HOOKLOG-TST-6-1: the gate skips blank lines (it must not stop at one).
     # Mutant R14: `continue` to `break` on the blank-line skip in the gate.
