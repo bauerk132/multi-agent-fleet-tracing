@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -816,6 +817,67 @@ class BridgeTests(unittest.TestCase):
                 bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
         self.assertEqual(caught.exception.outcome, "server_unavailable")
         self.assertEqual(calls, ["POST", "GET"])
+
+    def test_request_deadline_is_shared_across_response_reads(self):
+        clock = [0.0]
+        class Sock:
+            def __init__(self, parts=None, delay=2):
+                self.parts = parts or [b"HTTP/1.1 200 OK\r\n", b"Content-Length: 2\r\n\r\n", b"{}"]
+                self.delay = delay
+                self.timeouts = []
+                self.closed = False
+            def settimeout(self, value): self.timeouts.append(value)
+            def sendall(self, data): pass
+            def setsockopt(self, *args): pass
+            def recv_into(self, buf):
+                clock[0] += self.delay
+                if not self.parts: return 0
+                part = self.parts.pop(0)
+                buf[:len(part)] = part
+                return len(part)
+            def makefile(self, mode, buffering=-1):
+                import io
+                sock = self
+                class Raw(io.RawIOBase):
+                    def readable(self): return True
+                    def readinto(self, buf): return sock.recv_into(buf)
+                return Raw() if buffering == 0 else io.BufferedReader(Raw())
+            def close(self): self.closed = True
+        sock = Sock()
+        with patch.object(bridge.socket, "create_connection", return_value=sock), \
+             patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(BridgeError) as caught:
+                bridge.request_json("http://127.0.0.1:8765/api", attempts=1, timeout=5)
+        self.assertEqual(caught.exception.outcome, "server_unavailable")
+        self.assertTrue(sock.closed)
+        self.assertGreaterEqual(len(sock.timeouts), 2)
+        self.assertGreater(sock.timeouts[0], sock.timeouts[-1])
+        # All time is consumed before the terminating blank header line.
+        clock[0] = 0
+        header_sock = Sock([b"HTTP/1.1 200 OK\r\n", b"Content-Type: application/json\r\n",
+                            b"Content-Length: 2\r\n\r\n", b"{}"])
+        with patch.object(bridge.socket, "create_connection", return_value=header_sock), \
+             patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(BridgeError) as caught:
+                bridge.request_json("http://127.0.0.1:8765/api", attempts=1, timeout=5)
+        self.assertEqual(caught.exception.outcome, "server_unavailable")
+        self.assertTrue(header_sock.closed)
+        self.assertEqual(header_sock.parts, [b"{}"])
+        for parts in ([b"HTTP/1.1 200 OK\r\n", b"Content-Length: 2\r\n\r\n", b"{}"],
+                      [b"HTTP/1.1 200 OK\r\n", b"Transfer-Encoding: chunked\r\n\r\n", b"2\r\n{}\r\n0\r\n\r\n"]):
+            clock[0] = 0
+            sock = Sock(parts, delay=1)
+            with self.subTest(parts=parts), patch.object(bridge.socket, "create_connection", return_value=sock), \
+                 patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+                self.assertEqual(bridge.request_json("http://127.0.0.1:8765/api", attempts=1, timeout=5), (200, {}))
+            self.assertTrue(sock.closed)
+        clock[0] = 0
+        first, second = Sock(delay=2), Sock(delay=1)
+        with patch.object(bridge.socket, "create_connection", side_effect=[first, second]), \
+             patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(bridge.request_json("http://127.0.0.1:8765/api", attempts=2, timeout=5), (200, {}))
+        self.assertTrue(first.closed and second.closed)
+        self.assertGreaterEqual(second.timeouts[0], 5)
 
     def test_recovery_and_definite_http_failure_classifications(self):
         raw = canonical_bytes(canonical_doc())

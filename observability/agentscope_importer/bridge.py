@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import http.client
 import ipaddress
+import io
 import json
 import math
 import os
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1587,6 +1589,69 @@ class _TransportFailure(BridgeError):
     """An attempt failed before receiving a definite HTTP status."""
 
 
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request deadline expired")
+    return remaining
+
+
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, sock, deadline):
+        self.sock = sock
+        self.deadline = deadline
+        self.raw = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(_remaining(self.deadline))
+        count = self.raw.readinto(buffer)
+        _remaining(self.deadline)
+        return count
+
+    def close(self):
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, deadline):
+        self.sock, self.deadline = sock, deadline
+
+    def makefile(self, mode):
+        return io.BufferedReader(_DeadlineReader(self.sock, self.deadline))
+
+
+class _DeadlineConnection(http.client.HTTPConnection):
+    def __init__(self, host, *, deadline, **kwargs):
+        self.deadline = deadline
+        super().__init__(host, **kwargs)
+        self.response_class = lambda sock, *args, **kw: http.client.HTTPResponse(
+            _DeadlineSocket(sock, self.deadline), *args, **kw)
+
+    def connect(self):
+        self.timeout = _remaining(self.deadline)
+        super().connect()
+        _remaining(self.deadline)
+
+    def send(self, data):
+        if self.sock is None:
+            self.connect()
+        self.sock.settimeout(_remaining(self.deadline))
+        super().send(data)
+        _remaining(self.deadline)
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(lambda host, **kwargs: _DeadlineConnection(
+            host, deadline=request._fleet_deadline, **kwargs), request)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -1594,7 +1659,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _opener():
     # Do not route a local bearer token through environment-configured proxies.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _DeadlineHTTPHandler())
 
 
 def _multipart(raw):
@@ -1639,11 +1704,14 @@ def request_json(url, token=None, method="GET", body=None, content_type=None, at
     opener = _opener()
     for attempt in range(attempts):
         try:
+            deadline = time.monotonic() + timeout
             request = urllib.request.Request(url, data=body, headers=headers, method=method)
+            request._fleet_deadline = deadline
             with opener.open(request, timeout=timeout) as response:
                 if response.status not in (200, 201):
                     raise BridgeError("AgentScope returned an unexpected HTTP status", "rejected")
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
+                _remaining(deadline)
             if len(payload) > MAX_RESPONSE_BYTES:
                 raise BridgeError("AgentScope response exceeds the configured limit", "readback_failed")
             try:
