@@ -340,15 +340,17 @@ with `+`, for example `end-missing+start-missing`. The values are:
   lines). The start is empty.
 - `parent-inferred`: the subagent's parent edge matched exactly one
   Agent tool call in both directions.
-- `parent-ambiguous`: more than one Agent call could be the parent.
-  The parent is the turn. No pick is made.
+- `parent-ambiguous`: more than one Agent call could be the parent,
+  or one call is a candidate for multiple Starts. The parent is the turn.
+  No pick is made.
 - `parent-unmatched`: no Agent call matched. The parent is the turn.
 
 **The parent edge is inferred, not native.** The hooks never say which
 Agent tool call started which subagent. A link is made only when there
 is exactly one candidate in each direction. A candidate is an Agent
 call in the same session that starts up to 1 s after the subagent
-starts, no more than 10 s before it, and has the same subagent type.
+starts, no more than 10 s before it, and has the same subagent type. An Agent
+call without `subagent_type` matches `general-purpose` only.
 Any other case gets a `parent-*` label and the turn as parent. An
 Agent call made by a subagent is never a candidate for its own Start.
 In the original inferred caller graph, every edge whose caller chain
@@ -395,8 +397,9 @@ delivering the same file again reports `already_imported` and is safe.
   for a span that is unchanged, `span_conflict` for one that changed.
   Growth by new turns only (new spans, every old span unchanged) records
   `duplicate_span` for the old spans and no conflict. A turn that gains a
-  tool, or a subagent that gains its Stop (and the turn above it, whose end
-  moves), records `span_conflict` for each changed span, and the ledger
+  tool, or a subagent that gains its Stop, records `span_conflict` for each
+  changed span. A direct turn can change when its member subagent gains a
+  Stop; a subagent parented to an Agent tool need not move that turn. The ledger
   keeps the older version of it. Checked on synthetic input with the real
   converter and ledger. Import only sessions that are closed.
 - Parallel subagents of the same type stay `parent-ambiguous` until
