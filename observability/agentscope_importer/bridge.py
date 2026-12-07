@@ -2046,6 +2046,10 @@ def deliver_snapshot(conn, raw, producer, server, token, settings=None, *, synth
         source_kind, parsed, documents, normalization = _parse_source_snapshot(
             raw, producer, live=live and producer == "copilot", strict=live
         )
+        if (live and producer == "copilot" and source_kind == "jsonl"
+                and normalization["unreadable_lines"] > 0
+                and normalization["records_total"] == 0):
+            raise BridgeError("live Copilot snapshot contains no readable JSONL records")
         if live and producer == "claude-code":
             _check_live_claude_code_spans(source_kind, parsed)
         for document in documents:

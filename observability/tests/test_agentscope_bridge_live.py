@@ -114,6 +114,48 @@ class LiveBridgeTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
+    def test_unreadable_live_copilot_snapshot_refused_before_ledger_rows(self):
+        normalization = {"records_total": 0, "unreadable_lines": 1}
+        with patch.object(bridge, "_parse_source_snapshot", return_value=("jsonl", ([], 1), [], normalization)), \
+             patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imp, \
+             patch.object(bridge, "_deliver_document") as send:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(self.conn, b"placeholder", "copilot", "http://127.0.0.1:8765", "fake-token", live=True)
+        self.assertEqual(caught.exception.outcome, "rejected")
+        imp.assert_not_called()
+        send.assert_not_called()
+        self.assertTrue(all(value == 0 for value in ledger.counts(self.conn).values()))
+
+    def test_live_copilot_jsonl_classification_controls(self):
+        unreadable = b"ordinary unreadable text"
+        span = json.dumps(copilot_spans()[0]).encode()
+        metric = json.dumps({"resource": {"attributes": {}}, "scopeMetrics": [{
+            "scope": {"name": "example"}, "metrics": [{"descriptor": {"name": "duration", "type": "HISTOGRAM"}}]
+        }]}).encode()
+        samples = ((unreadable, 0, 1, 0), (unreadable + b"\n" + span, 1, 1, 0),
+                   (metric + b"\n" + metric, 2, 0, 2))
+        for raw, records, unreadable_count, metrics in samples:
+            with self.subTest(records=records):
+                kind, _, docs, norm = bridge._parse_source_snapshot(raw, "copilot", live=True)
+                self.assertEqual((kind, norm["records_total"], norm["unreadable_lines"], norm["metrics_skipped"]),
+                                 ("jsonl", records, unreadable_count, metrics))
+                if records == 0:
+                    with self.assertRaises(BridgeError) as caught:
+                        deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:8765", "token", live=True)
+                    self.assertEqual(caught.exception.outcome, "rejected")
+                    self.assertTrue(all(value == 0 for value in ledger.counts(self.conn).values()))
+                elif metrics:
+                    result = deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:8765", "token", live=True)
+                    self.assertEqual(result["outcome"], "rejected")
+                else:
+                    self.assertEqual(len(docs), 1)
+                    with patch.object(bridge, "_deliver_document", return_value={
+                        "outcome": "delivered", "quality": "complete", "already_imported": False, "verified": True,
+                    }) as send:
+                        result = deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:8765", "token", live=True)
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(result["live_normalization"]["unreadable_lines"], 1)
+
     def test_live_renames_copilot_names_and_counts_sanitized_attributes(self):
         kind, _, documents, normalization = bridge._parse_source_snapshot(
             json.dumps(copilot_spans()).encode(), "copilot", live=True
