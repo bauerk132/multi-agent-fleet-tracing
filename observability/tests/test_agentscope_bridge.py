@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
@@ -821,6 +822,13 @@ class BridgeTests(unittest.TestCase):
                 bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
         self.assertEqual(caught.exception.outcome, "server_unavailable")
         self.assertEqual(calls, ["POST", "GET"])
+
+    def test_deadline_handler_refuses_request_without_deadline(self):
+        request = urllib.request.Request("http://127.0.0.1:8765/api")
+        with patch.object(bridge.socket, "create_connection") as connect:
+            with self.assertRaisesRegex(BridgeError, "HTTP request is missing a deadline"):
+                bridge._opener().open(request, timeout=1)
+        connect.assert_not_called()
 
     def test_request_deadline_is_shared_across_response_reads(self):
         clock = [0.0]

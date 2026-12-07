@@ -1648,8 +1648,11 @@ class _DeadlineConnection(http.client.HTTPConnection):
 
 class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, request):
+        deadline = getattr(request, "_fleet_deadline", None)
+        if deadline is None:
+            raise BridgeError("HTTP request is missing a deadline")
         return self.do_open(lambda host, **kwargs: _DeadlineConnection(
-            host, deadline=request._fleet_deadline, **kwargs), request)
+            host, deadline=deadline, **kwargs), request)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
