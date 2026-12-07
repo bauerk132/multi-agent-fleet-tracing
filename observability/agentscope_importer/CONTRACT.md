@@ -284,3 +284,119 @@ stays `complete` for a clean import (the accounting ladder, §5).
   proves the fleet document is accepted by the real importer.
 - `build_feed`'s `"llm"`-name-only token summing is a
   collector-side follow-up, documented in §3, not fixed here.
+
+## 9. Claude Code hook-log source (live)
+
+This section covers a second Claude Code source. It is separate from
+the M7-B OTel path. The full detail is in
+`reviews/claude-hook-log/SPEC.md`. This section is the short contract.
+
+**What the source is.** Claude Code runs async hooks that write one
+JSON line per event: `PreToolUse`, `PostToolUse`,
+`PostToolUseFailure`, `SubagentStart` and `SubagentStop`. The
+converter `python -m claude_hook_log convert` turns those lines into a
+flat fleet span array. The array reaches the importer through
+`deliver --live --producer claude-code`. Each Claude Code session
+becomes one AgentScope run.
+
+**Live gate rules.** The bridge accepts an array whose spans carry
+`observation.source = "hook-log"` only when all of these hold:
+
+- The producer is `claude-code`. In live delivery no other producer is
+  accepted for this source: a snapshot in which any span carries
+  `observation.source = "hook-log"` is refused under any other producer
+  before any ledger write or upload, and the message names no value.
+- Every span name is `agent.run` or `tool.exec`. Nothing else.
+- Every attribute key is one of these nine: `agent.name`, `agent.role`,
+  `session.id`, `turn.id`, `observation.source`,
+  `observation.completeness`, `gen_ai.tool.name`, `gen_ai.tool.call.id`,
+  `error.type`.
+- The whole array has one source. A mixed array is refused.
+
+The hook-log source cannot use `llm.call`, `hook.exec` or any token or
+model key. Those belong to the OTel path only.
+
+**Mapping.**
+
+| Hook log | Span |
+|---|---|
+| Session (`session_id`) | Run. One run per session. |
+| Prompt (`prompt_id`) | Derived turn span, `agent.run`, `agent.role=main`. |
+| PreToolUse plus PostToolUse or PostToolUseFailure, same `tool_use_id` | Tool span, `tool.exec`. |
+| SubagentStart to SubagentStop, same `agent_id` | Subagent span, `agent.run`, `agent.role=subagent:<agent_type>`. |
+
+**`observation.completeness`.** This label is absent on a span that is
+fully native and fully paired. When present, it is a sorted set joined
+with `+`, for example `end-missing+start-missing`. The values are:
+
+- `derived`: a turn span. The hooks mark no turn bounds, so its times
+  are the earliest and latest of its events.
+- `end-missing`: a Pre with no Post, or a subagent with no Stop. The
+  end is empty and the status is `unknown`.
+- `start-missing`: a Post with neither a Pre nor a usable `duration_ms`
+  (a Post with no Pre but a usable `duration_ms` starts at
+  `ts - duration_ms` and gets no label), or a subagent whose Start is
+  missing (a Stop with no Start, or a subagent known only from its tool
+  lines). The start is empty.
+- `parent-inferred`: the subagent's parent edge matched exactly one
+  Agent tool call in both directions.
+- `parent-ambiguous`: more than one Agent call could be the parent.
+  The parent is the turn. No pick is made.
+- `parent-unmatched`: no Agent call matched. The parent is the turn.
+
+**The parent edge is inferred, not native.** The hooks never say which
+Agent tool call started which subagent. A link is made only when there
+is exactly one candidate in each direction. A candidate is an Agent
+call in the same session that starts up to 1 s after the subagent
+starts, no more than 10 s before it, and has the same subagent type.
+Any other case gets a `parent-*` label and the turn as parent. An
+Agent call is never taken as the parent of a subagent that made that
+call itself or that sits above it in the caller chain: that edge is
+withdrawn to `parent-unmatched`.
+
+**Recorded exception: full MCP tool names.** For this source only,
+`gen_ai.tool.name` carries the full tool name, including `mcp__*`
+names such as `mcp__hivemind__memory_write`. This is Kyle's decision
+of 2026-12-04 (SPEC §3.1, option A). The name still passes the
+safe-text check and is capped at 128 characters. The M7-B OTel path
+still refuses `mcp__*` names (`claude_code_plugin/_sanitize.py`). This
+exception does not extend to that path.
+
+**Never carried.** The converter drops `input`, the error text,
+`response_chars`, `agent_transcript_path` and `last_message_chars`.
+`input.subagent_type` is read only to match parents. It is never
+carried.
+
+**Upload timeout.** The import upload POST waits `min(600, 30 + len(body) / 65536)`
+seconds for the answer: a 30 s floor plus 1 s per 64 KiB of upload, capped
+at 10 minutes (the 16 MiB input cap gives about 286 s). Every readback GET
+keeps a 5 s timeout. AgentScope parses and stores the whole upload before
+it answers, so a large session can take longer than the old fixed 5 s: a
+live delivery of 5,001 spans (3.0 MB upload) answered after roughly 15 to
+20 s and 10,000 spans (6.1 MB) after roughly 30 to 40 s on one machine.
+A `server_unavailable` ("AgentScope transport
+failed") after a slow upload can mean the import completed anyway. The
+upload is retried, and the server deduplicates by the predicted ids, so
+delivering the same file again reports `already_imported` and is safe.
+
+**Known gaps (SPEC §5).**
+
+- Timing: hook timestamps come from separate async processes and lag
+  the real events. A paired tool span ends at the Post time and starts
+  at the Post time minus `duration_ms`, so its duration stays exact.
+  When the Post has no usable `duration_ms`, the span starts at the Pre
+  time instead and its duration is only as exact as the hook
+  timestamps. Turn and subagent times come from hook timestamps.
+- No tokens, cost or model.
+- No session-end signal. Re-importing a session that has grown makes a
+  second AgentScope run. The Fleet ledger keeps the first write of every
+  span and records one note per span of the second import: `duplicate_span`
+  for a span that is unchanged, `span_conflict` for one that changed.
+  Growth by new turns only (new spans, every old span unchanged) records
+  `duplicate_span` for the old spans and no conflict. A turn that gains a
+  tool, or a subagent that gains its Stop (and the turn above it, whose end
+  moves), records `span_conflict` for each changed span, and the ledger
+  keeps the older version of it. Checked on synthetic input with the real
+  converter and ledger. Import only sessions that are closed.
+- Parallel subagents of the same type stay `parent-ambiguous` until
+  the hook logs a native link.

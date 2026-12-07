@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
@@ -848,6 +849,123 @@ class BridgeTests(unittest.TestCase):
                 bridge.request_json("http://127.0.0.1:8765/api/v1/runs", "synthetic-token")
         self.assertEqual(opener.calls, 1)
         self.assertEqual(caught.exception.outcome, "rejected")
+
+    # HOOKLOG-CON-6-1: the one import upload POST scales its timeout with the
+    # body; every other request keeps the default 5 s.
+    def delivery_timeouts(self, pad=0):
+        """Run _deliver_document through the real request_json against a fake
+        opener; return [(method, path, timeout)] for every request sent."""
+        raw = canonical_bytes(canonical_doc())
+        report = report_for(raw)
+        run, spans, run_summary = readback_for(raw)
+        ids = predict_target_ids(raw)
+        routes = {
+            ("POST", "/api/v1/imports"): (201, report),
+            ("GET", "/api/v1/imports/" + ids["import_id"]): (200, report_for(raw)),
+            ("GET", "/api/v1/runs/" + run["id"]): (200, run),
+            ("GET", "/api/v1/runs"): (200, [run_summary]),
+            ("GET", "/api/v1/runs/%s/spans" % run["id"]): (200, spans),
+        }
+        calls = []
+
+        class FakeResponse:
+            def __init__(self, status, payload):
+                self.status = status
+                self.payload = json.dumps(payload).encode("utf-8")
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                return self.payload[:size]
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                path = urllib.parse.urlsplit(request.full_url).path
+                calls.append((request.get_method(), path, timeout))
+                status, payload = routes[(request.get_method(), path)]
+                return FakeResponse(status, payload)
+
+        real_multipart = bridge._multipart
+
+        def padded_multipart(data):
+            boundary, body = real_multipart(data)
+            return boundary, body + b" " * pad
+
+        with patch.object(bridge, "_opener", return_value=FakeOpener()),                 patch.object(bridge, "_multipart", side_effect=padded_multipart):
+            result = bridge._deliver_document(
+                raw, "http://127.0.0.1:8765", "synthetic-token", synthetic_only=True
+            )
+        self.assertTrue(result["verified"])
+        return calls
+
+    def test_upload_post_gets_the_floor_timeout_for_a_small_body_and_gets_stay_at_5(self):
+        calls = self.delivery_timeouts()
+        posts = [call for call in calls if call[0] == "POST"]
+        gets = [call for call in calls if call[0] == "GET"]
+        self.assertEqual(len(posts), 1)
+        self.assertGreaterEqual(posts[0][2], 30)
+        self.assertLess(posts[0][2], 31)
+        self.assertEqual(len(gets), 4)
+        self.assertEqual({call[2] for call in gets}, {5})
+
+    def test_upload_post_timeout_scales_with_a_large_body(self):
+        calls = self.delivery_timeouts(pad=6 * 1024 * 1024)
+        posts = [call for call in calls if call[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        # 30 s floor plus 96 s for 6 MiB, plus a hair for the small document.
+        self.assertGreater(posts[0][2], 125)
+        self.assertLess(posts[0][2], 127)
+        self.assertEqual({call[2] for call in calls if call[0] == "GET"}, {5})
+
+    def test_upload_timeout_formula_floor_scale_and_cap(self):
+        self.assertEqual(bridge._upload_timeout(b""), 30)
+        self.assertEqual(bridge._upload_timeout(b"x" * 65536), 31)
+        self.assertEqual(bridge._upload_timeout(b"x" * (3 * 1024 * 1024)), 78)
+        self.assertEqual(bridge._upload_timeout(b"x" * (16 * 1024 * 1024)), 286)
+        self.assertEqual(bridge._upload_timeout(b"x" * 40_000_000), 600)
+
+    def test_request_json_default_timeout_is_5_and_a_keyword_overrides_it(self):
+        seen = []
+
+        class FakeResponse:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                return b"[]"
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                seen.append(timeout)
+                return FakeResponse()
+
+        with patch.object(bridge, "_opener", return_value=FakeOpener()):
+            bridge.request_json("http://127.0.0.1:8765/api/v1/runs", "synthetic-token")
+            bridge.request_json("http://127.0.0.1:8765/api/v1/runs", "synthetic-token", timeout=42.5)
+        self.assertEqual(seen, [5, 42.5])
+
+    def test_request_json_refuses_a_bad_timeout_before_any_request(self):
+        class FakeOpener:
+            calls = 0
+            def open(self, request, timeout):
+                self.calls += 1
+                raise AssertionError("no request may be sent")
+
+        opener = FakeOpener()
+        bad = (0, -1, -0.5, True, False, None, "30", float("nan"), float("inf"), [5])
+        with patch.object(bridge, "_opener", return_value=opener):
+            for value in bad:
+                with self.subTest(timeout=value):
+                    with self.assertRaises(BridgeError) as caught:
+                        bridge.request_json(
+                            "http://127.0.0.1:8765/api/v1/runs", "synthetic-token",
+                            timeout=value,
+                        )
+                    self.assertIn("timeout", str(caught.exception))
+        self.assertEqual(opener.calls, 0)
 
     def test_duplicate_receipt_preserves_run_ids_and_graph_derivation(self):
         span = {"traceId": "t", "spanId": "s", "name": "agent.run",

@@ -744,5 +744,441 @@ class LiveClaudeCodeGapTests(unittest.TestCase):
                 self.assertNotIn(value, message)
 
 
+HOOK_TRACE = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+HOOK_SESSION = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+HOOK_TOOL_ERROR = cc_mapping.SAFE_MSG["tool"]
+
+
+def _hook_attrs(**extra):
+    base = {
+        "agent.name": "claude-code", "observation.source": "hook-log",
+        "agent.role": "main", "session.id": HOOK_SESSION,
+    }
+    base.update(extra)
+    return base
+
+
+def hook_log_spans():
+    return [
+        {"traceId": HOOK_TRACE, "spanId": "1111111111111111", "name": "agent.run",
+         "startTimeUnixNano": 1764890506390000000, "endTimeUnixNano": 1764890509000000000,
+         "status": "ok",
+         "attributes": _hook_attrs(**{"turn.id": "1", "observation.completeness": "derived"})},
+        {"traceId": HOOK_TRACE, "spanId": "2222222222222222",
+         "parentSpanId": "1111111111111111", "name": "tool.exec",
+         "startTimeUnixNano": 1764890506800000000, "endTimeUnixNano": 1764890507019000000,
+         "status": "ok",
+         "attributes": _hook_attrs(**{
+             "gen_ai.tool.name": "mcp__hivemind__memory_write",
+             "gen_ai.tool.call.id": "toolu_01SYNTHETIC0001"})},
+        {"traceId": HOOK_TRACE, "spanId": "3333333333333333",
+         "parentSpanId": "2222222222222222", "name": "agent.run",
+         "startTimeUnixNano": 1764890506546000000, "status": "unknown",
+         "attributes": _hook_attrs(**{
+             "agent.role": "subagent:Explore",
+             "observation.completeness": "end-missing+parent-inferred"})},
+        {"traceId": HOOK_TRACE, "spanId": "4444444444444444",
+         "parentSpanId": "1111111111111111", "name": "tool.exec",
+         "startTimeUnixNano": 1764890508000000000, "endTimeUnixNano": 1764890508100000000,
+         "status": {"code": 2, "message": HOOK_TOOL_ERROR},
+         "attributes": _hook_attrs(**{
+             "gen_ai.tool.name": "Bash",
+             "gen_ai.tool.call.id": "toolu_01SYNTHETIC0002",
+             "error.type": "ToolError"})},
+        {"traceId": HOOK_TRACE, "spanId": "5555555555555555",
+         "parentSpanId": "1111111111111111", "name": "tool.exec",
+         "startTimeUnixNano": 1764890508200000000, "endTimeUnixNano": 1764890508300000000,
+         "status": "cancelled",
+         "attributes": _hook_attrs(**{
+             "gen_ai.tool.name": "Bash",
+             "gen_ai.tool.call.id": "toolu_01SYNTHETIC0003",
+             "error.type": "Cancelled"})},
+    ]
+
+
+def hook_log_raw(spans=None):
+    return json.dumps(
+        hook_log_spans() if spans is None else spans, sort_keys=True,
+    ).encode("utf-8")
+
+
+class LiveHookLogBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = ledger.open_ledger(":memory:")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def assert_refused(self, spans, message=None):
+        with patch.object(bridge, "_deliver_document") as send, \
+                patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(
+                    self.conn, hook_log_raw(spans), "claude-code",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        text = str(caught.exception)
+        if message is not None:
+            self.assertIn(message, text)
+        return text
+
+    def test_hook_log_array_passes_gate_and_validation(self):
+        raw = hook_log_raw()
+        kind, parsed, documents, _norm = bridge._parse_source_snapshot(
+            raw, "claude-code", live=False, strict=True
+        )
+        self.assertEqual(kind, "spans")
+        bridge._check_live_claude_code_spans(kind, parsed)
+        self.assertTrue(documents)
+        for document in documents:
+            bridge.validate_artifact(
+                document, canonical_bytes(document),
+                bridge.ImportSettings().max_bytes_per_import,
+            )
+            self.assertEqual(document["run"]["metadata"]["producer"], "claude-code")
+            self.assertFalse(bridge._carries_synthetic_marker(document))
+
+    def test_hook_log_array_delivered_live(self):
+        with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
+            result = deliver_snapshot(
+                self.conn, hook_log_raw(), "claude-code",
+                "http://127.0.0.1:8765", "fake-token", live=True,
+            )
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(result["mode"], "live")
+        self.assertEqual(ledger.counts(self.conn)["imports"], 1)
+
+    def assert_copilot_refused(self, raw):
+        with patch.object(bridge, "_deliver_document") as send,                 patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(
+                    self.conn, raw, "copilot",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        return str(caught.exception)
+
+    def test_hook_log_refused_for_copilot_producer_live(self):
+        text = self.assert_copilot_refused(hook_log_raw())
+        self.assertIn("producer claude-code", text)
+
+    def test_hook_log_span_among_others_refused_for_copilot_live(self):
+        canary = "CANARY-VAL-6c2d"
+        for position in (0, 1, -1):
+            with self.subTest(position=position):
+                spans = hook_log_spans()
+                for span in spans:
+                    span["attributes"]["observation.source"] = canary
+                spans[position]["attributes"]["observation.source"] = "hook-log"
+                text = self.assert_copilot_refused(hook_log_raw(spans))
+                self.assertNotIn(canary, text)
+
+    def test_hook_log_jsonl_refused_for_copilot_live(self):
+        raw = b"\n".join(
+            json.dumps(span, sort_keys=True).encode("utf-8") for span in hook_log_spans()
+        )
+        self.assert_copilot_refused(raw)
+
+    # HOOKLOG-SEC-3-1: the JSONL parse decodes with errors="replace", so the
+    # producer gate must decode the same way. One invalid byte anywhere in a
+    # JSONL snapshot must not let a hook-log span through under copilot.
+    def assert_invalid_byte_refused(self, raw):
+        text = self.assert_copilot_refused(raw)
+        self.assertIn("hook-log spans are accepted only with producer claude-code", text)
+
+    def test_hook_log_jsonl_with_leading_invalid_byte_refused_for_copilot_live(self):
+        line = json.dumps(hook_log_spans()[0], sort_keys=True).encode("utf-8")
+        self.assert_invalid_byte_refused(b"\xff\n" + line)
+
+    def test_hook_log_jsonl_with_invalid_byte_in_the_hook_log_line_refused_for_copilot_live(self):
+        span = hook_log_spans()[0]
+        span["attributes"]["note.dropped"] = "MARK"
+        line = json.dumps(span, sort_keys=True).encode("utf-8")
+        self.assertEqual(line.count(b"MARK"), 1)
+        self.assert_invalid_byte_refused(line.replace(b"MARK", b"a\xffb"))
+
+    def test_hook_log_jsonl_with_invalid_byte_after_the_hook_log_line_refused_for_copilot_live(self):
+        line = json.dumps(hook_log_spans()[0], sort_keys=True).encode("utf-8")
+        self.assert_invalid_byte_refused(line + b"\n\xff\n")
+
+    def test_hook_log_jsonl_with_crlf_and_invalid_byte_refused_for_copilot_live(self):
+        line = json.dumps(hook_log_spans()[0], sort_keys=True).encode("utf-8")
+        self.assert_invalid_byte_refused(b"\xff\r\n" + line + b"\r\n")
+
+    def test_copilot_jsonl_with_invalid_byte_and_no_hook_log_source_not_refused_by_the_gate(self):
+        spans = hook_log_spans()
+        for span in spans:
+            span["attributes"]["observation.source"] = "otel-export"
+        raw = b"\xff\n" + b"\n".join(
+            json.dumps(span, sort_keys=True).encode("utf-8") for span in spans
+        )
+        self.assertFalse(bridge._carries_hook_log_source(raw))
+        with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
+            deliver_snapshot(
+                self.conn, raw, "copilot",
+                "http://127.0.0.1:8765", "fake-token", live=True,
+            )
+        self.assertEqual(send.call_count, 1)
+
+    # HOOKLOG-TST-5-1: the gate and the JSONL parse must decode the same way.
+    # Mutants (each in a temp copy): M1 `errors="ignore"` in the parse, M2 in
+    # the shared helper, M3 in the gate.
+    @staticmethod
+    def jsonl(*spans):
+        return b"\n".join(json.dumps(span, sort_keys=True).encode("utf-8") for span in spans)
+
+    def test_the_helper_keeps_a_replacement_character_for_an_invalid_byte(self):
+        self.assertEqual(bridge._decode_jsonl_snapshot(b"a\xffb"), "a�b")
+        self.assertEqual(bridge._decode_jsonl_snapshot(b"hook-\xfflog"), "hook-�log")
+        self.assertNotEqual(bridge._decode_jsonl_snapshot(b"hook-\xfflog"), "hook-log")
+
+    def test_an_invalid_byte_inside_the_source_value_is_not_read_as_hook_log(self):
+        raw = self.jsonl(hook_log_spans()[0]).replace(b'"hook-log"', b'"hook-\xfflog"')
+        self.assertIn(b"hook-\xfflog", raw)
+        self.assertFalse(bridge._carries_hook_log_source(raw))
+        with patch.object(bridge, "_deliver_document") as send, \
+                patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(
+                    self.conn, raw, "copilot",
+                    "http://127.0.0.1:8765", "fake-token", live=True,
+                )
+        send.assert_not_called()
+        imported.assert_not_called()
+        self.assertEqual(ledger.counts(self.conn)["imports"], 0)
+        # The parse refuses it as malformed metadata; the gate did not fire.
+        self.assertNotIn("hook-log spans are accepted only", str(caught.exception))
+
+    def parse_says_hook_log(self, raw):
+        """True if the JSONL parse reads a span whose observation.source is "hook-log".
+
+        Span validation and mapping are stubbed so the answer depends only on
+        how the parse decoded the bytes, not on whether the rest of the span
+        would later be refused.
+        """
+        with patch.object(bridge, "_validate_flat_spans"), \
+                patch.object(bridge, "map_spans",
+                             return_value={"documents": [], "dropped": []}):
+            kind, parsed, _docs, _norm = bridge._parse_source_snapshot(
+                raw, "claude-code", live=False, strict=False)
+        spans = parsed[0] if kind == "jsonl" else [parsed]
+        return any(isinstance(span, dict)
+                   and isinstance(span.get("attributes"), dict)
+                   and span["attributes"].get("observation.source") == "hook-log"
+                   for span in spans)
+
+    def test_the_gate_and_the_parse_agree_on_every_byte_variant(self):
+        root = hook_log_spans()[0]
+        child = hook_log_spans()[1]
+        line = self.jsonl(root)
+        marked = dict(root, attributes=dict(root["attributes"], **{"turn.id": "MARK"}))
+        bad_source = line.replace(b'"hook-log"', b'"hook-\xfflog"')
+        other = dict(child, attributes=dict(child["attributes"]))
+        other["attributes"]["observation.source"] = "otel-export"
+        cases = {
+            "clean": (line, True),
+            "invalid byte in the source value": (bad_source, False),
+            "invalid byte in another value":
+                (self.jsonl(marked).replace(b"MARK", b"a\xffb"), True),
+            "invalid byte before the line": (b"\xff\n" + line, True),
+            "invalid byte after the line": (line + b"\n\xff\n", True),
+            "invalid byte on its own line between spans":
+                (line + b"\n\xff\n" + self.jsonl(child), True),
+            "CRLF and an invalid byte": (b"\xff\r\n" + line + b"\r\n", True),
+            "CRLF with the invalid byte in the source value":
+                (bad_source + b"\r\n", False),
+            "good line next to a bad-source line":
+                (line + b"\n" + bad_source, True),
+            "bad-source line next to another source":
+                (self.jsonl(other) + b"\n" + bad_source, False),
+            # HOOKLOG-TST-6-1: a blank line is skipped, never the end of input.
+            "blank line first": (b"\n" + line, True),
+            "blank line between another source and hook-log":
+                (self.jsonl(other) + b"\n\n" + line, True),
+            "whitespace-only line between another source and hook-log":
+                (self.jsonl(other) + b"\n \t \n" + line, True),
+            "CRLF blank line between another source and hook-log":
+                (self.jsonl(other) + b"\r\n\r\n" + line + b"\r\n", True),
+            "blank line then bad-source line":
+                (self.jsonl(other) + b"\n\n" + bad_source, False),
+            # HOOKLOG-TST-6b-1: each line is stripped by str.strip() in both the
+            # gate and the parse. JSON tolerates only space, tab, CR and LF, so
+            # NBSP and \x1f tell a real strip from a no-op. The whole-text
+            # json.loads fails on all three, so the per-line path is the one used.
+            # Mutants: R14d (gate strip), R14d-parse (parse strip), R14d-both.
+            "NBSP-prefixed hook-log line": (b"\xc2\xa0" + line, True),
+            "x1f-prefixed hook-log line": (b"\x1f" + line, True),
+            "NBSP-prefixed hook-log line after another source":
+                (self.jsonl(other) + b"\n\xc2\xa0" + line, True),
+        }
+        for name, (raw, expected) in cases.items():
+            with self.subTest(case=name):
+                gate = bridge._carries_hook_log_source(raw)
+                parse = self.parse_says_hook_log(raw)
+                self.assertEqual(gate, parse)
+                self.assertEqual(gate, expected)
+
+    # HOOKLOG-TST-6-1: the gate skips blank lines (it must not stop at one).
+    # Mutant R14: `continue` to `break` on the blank-line skip in the gate.
+    def test_hook_log_line_after_a_blank_line_refused_for_copilot_live(self):
+        other = hook_log_spans()[1]
+        other["attributes"]["observation.source"] = "otel-export"
+        first = self.jsonl(other)
+        rest = self.jsonl(*hook_log_spans()[:2])
+        for name, blank in (
+            ("empty line", b"\n\n"),
+            ("whitespace-only line", b"\n \t \n"),
+            ("CRLF blank line", b"\r\n\r\n"),
+            ("several blank lines", b"\n\n\n \n\n"),
+        ):
+            with self.subTest(blank=name):
+                self.assertTrue(bridge._carries_hook_log_source(first + blank + rest))
+                text = self.assert_copilot_refused(first + blank + rest)
+                self.assertIn("hook-log spans are accepted only with producer claude-code", text)
+
+    def test_hook_log_otlp_attribute_refused_for_copilot_live(self):
+        spans = []
+        for span in hook_log_spans():
+            attrs = [{"key": k, "value": {"stringValue": v}}
+                     for k, v in span["attributes"].items()]
+            spans.append({"traceId": span["traceId"], "spanId": span["spanId"],
+                          "name": span["name"], "attributes": attrs})
+        payload = {"resourceSpans": [{"resource": {"attributes": []},
+                                      "scopeSpans": [{"spans": spans}]}]}
+        self.assert_copilot_refused(json.dumps(payload).encode("utf-8"))
+
+    def test_copilot_live_without_hook_log_source_is_not_refused_by_the_gate(self):
+        # Copilot snapshots that carry no hook-log span keep working as before.
+        spans = hook_log_spans()
+        for span in spans:
+            span["attributes"]["observation.source"] = "otel-export"
+        with patch.object(bridge, "_deliver_document", return_value=CC_RESULT) as send:
+            deliver_snapshot(
+                self.conn, hook_log_raw(spans), "copilot",
+                "http://127.0.0.1:8765", "fake-token", live=True,
+            )
+        self.assertEqual(send.call_count, 1)
+
+    def test_hook_log_llm_call_refused(self):
+        spans = hook_log_spans()
+        spans[1]["name"] = "llm.call"
+        self.assert_refused(spans, message="span name is not one the adapter emits")
+
+    def test_hook_log_hook_exec_refused(self):
+        spans = hook_log_spans()
+        spans[1]["name"] = "hook.exec"
+        self.assert_refused(spans, message="span name is not one the adapter emits")
+
+    def test_hook_log_otel_only_attribute_keys_refused(self):
+        for key, value in (
+            ("gen_ai.usage.input_tokens", 5),
+            ("gen_ai.usage.output_tokens", 5),
+            ("gen_ai.usage.cache_read.input_tokens", 5),
+            ("gen_ai.usage.cache_creation.input_tokens", 5),
+            ("gen_ai.request.model", "CANARY-MODEL-7a3f"),
+            ("fleet.span", "x"),
+            ("fleet.trace", "x"),
+        ):
+            with self.subTest(key=key):
+                spans = hook_log_spans()
+                spans[0]["attributes"][key] = value
+                text = self.assert_refused(
+                    spans, message="attribute the adapter never emits"
+                )
+                self.assertNotIn(key, text)
+                self.assertNotIn("CANARY-MODEL-7a3f", text)
+
+    def test_hook_log_extra_span_field_refused(self):
+        spans = hook_log_spans()
+        spans[1]["kind"] = 1
+        self.assert_refused(spans, message="field the adapter never emits")
+
+    def test_mixed_sources_refused(self):
+        mixed = hook_log_spans() + claude_code_spans()
+        self.assert_refused(mixed, message="mixed sources")
+        reverse = claude_code_spans() + hook_log_spans()
+        self.assert_refused(reverse, message="mixed sources")
+
+    def test_unknown_or_missing_source_refused(self):
+        # Safe-looking unknown values reach the gate. Empty, non-string and
+        # missing values are refused earlier by the general parse checks.
+        for source in ("hook-logs", "hook", "CANARY-SRC-8c1d"):
+            with self.subTest(source=source):
+                spans = hook_log_spans()
+                spans[1]["attributes"]["observation.source"] = source
+                text = self.assert_refused(
+                    spans, message="observation.source otel-export or hook-log"
+                )
+                if source.startswith("CANARY"):
+                    self.assertNotIn(source, text)
+        for source in ("", None, 7):
+            with self.subTest(source=source):
+                spans = hook_log_spans()
+                spans[1]["attributes"]["observation.source"] = source
+                self.assert_refused(spans)
+        spans = hook_log_spans()
+        spans[1]["attributes"].pop("observation.source")
+        self.assert_refused(spans)
+
+    def test_wrong_agent_name_refused(self):
+        spans = hook_log_spans()
+        spans[0]["attributes"]["agent.name"] = "CANARY-AGENT-2b9e"
+        text = self.assert_refused(spans)
+        self.assertNotIn("CANARY-AGENT-2b9e", text)
+
+    def test_refusal_messages_do_not_echo_values(self):
+        canary = "CANARY-VAL-4e6a"
+        cases = []
+        spans = hook_log_spans()
+        spans[1]["name"] = canary
+        cases.append(spans)
+        spans = hook_log_spans()
+        spans[1]["attributes"][canary] = canary
+        cases.append(spans)
+        spans = hook_log_spans()
+        spans[1][canary] = canary
+        cases.append(spans)
+        spans = hook_log_spans()
+        spans[1]["attributes"]["observation.source"] = canary
+        cases.append(spans)
+        for index, spans in enumerate(cases):
+            with self.subTest(case=index):
+                self.assertNotIn(canary, self.assert_refused(spans))
+
+    def test_refusal_hint_names_both_converters(self):
+        with self.assertRaises(BridgeError) as caught:
+            bridge._check_live_claude_code_spans("otlp", [])
+        text = str(caught.exception)
+        self.assertIn("python -m claude_code_plugin convert", text)
+        self.assertIn("python -m claude_hook_log convert", text)
+
+    def test_hook_log_constants_pinned(self):
+        self.assertEqual(
+            bridge.LIVE_CLAUDE_CODE_SOURCES, frozenset({"otel-export", "hook-log"})
+        )
+        self.assertEqual(
+            bridge.LIVE_HOOK_LOG_SPAN_NAMES, frozenset({"agent.run", "tool.exec"})
+        )
+        self.assertEqual(
+            bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS,
+            frozenset({
+                "agent.name", "agent.role", "session.id", "turn.id",
+                "observation.source", "observation.completeness",
+                "gen_ai.tool.name", "gen_ai.tool.call.id", "error.type",
+            }),
+        )
+        self.assertLessEqual(
+            bridge.LIVE_HOOK_LOG_SPAN_NAMES, bridge.LIVE_CLAUDE_CODE_SPAN_NAMES
+        )
+        self.assertLessEqual(
+            bridge.LIVE_HOOK_LOG_ATTRIBUTE_KEYS, bridge.LIVE_CLAUDE_CODE_ATTRIBUTE_KEYS
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
