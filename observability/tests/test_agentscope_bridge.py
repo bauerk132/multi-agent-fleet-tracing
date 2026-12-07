@@ -1071,6 +1071,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual({call[2] for call in calls if call[0] == "GET"}, {5})
 
     def test_upload_timeout_formula_floor_scale_and_cap(self):
+        self.assertEqual(bridge._upload_timeout(b"x" * 98304), 31.5)
         self.assertEqual(bridge._upload_timeout(b""), 30)
         self.assertEqual(bridge._upload_timeout(b"x" * 65536), 31)
         self.assertEqual(bridge._upload_timeout(b"x" * (3 * 1024 * 1024)), 78)
