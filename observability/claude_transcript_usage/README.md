@@ -83,7 +83,7 @@ Coordinator rulings (each has a test):
 5. A non-bool `isSidechain` is treated as absent: the record stays in the main file, and in a subagent file it is `records_agent_mismatch`.
 6. `_vocab.py` holds its own copy of the `safe_text(value, 256)` rules used for tool-use ids. `reader.py` does not import `claude_hook_log`. A test pins the same verdict on a 40-string corpus against `claude_hook_log.convert.safe_text`.
 7. A `sessionId` that is absent or not a UUID is `records_foreign_session`.
-8. The long-path test builds a path over 260 characters at test time and skips, with a printed reason naming the OS limit, only where the OS cannot create one. On Windows the reader opens files with the `\\?\` extended-length prefix.
+8. The long-path test builds a path over 260 characters at test time and skips, with a printed reason naming the OS limit, only where the OS cannot create one. The reader supports long Windows paths through its native handle-based traversal.
 
 Mechanical choices where the SPEC is silent (small, listed in the done note):
 
@@ -118,4 +118,15 @@ output for the committed tree.
 
 ### Input path trust boundary
 
-Input parent directories and the directories traversed below the supplied subagents path must remain trusted and stable while reading. The reader checks the final input file using a no-follow open and reads from that checked handle, but directory enumeration and traversal still use pathnames. A directory changed concurrently could therefore redirect traversal; this is not a complete defense against concurrent path replacement. Windows requires file-attribute support on the opened handle, and POSIX requires no-follow and nonblocking open flags.
+The reader anchors each supplied path at a validated filesystem root and opens each
+component relative to its already opened parent. Directory entries are enumerated
+from that directory handle; selected files are checked and read from the same pinned
+object. Symbolic links and Windows reparse points in selected paths are refused.
+An open handle pins an object, not its contents: another writer can still alter its
+bytes during reading. The streaming limits remain enforced as bytes are read.
+
+The reader retains one handle per selected file until processing completes, up to
+one main file and 2,000 subagent files, plus transient directory and stream handles.
+Hosts with lower file descriptor or handle limits may refuse an otherwise valid
+selection with `input_unreadable`. Resource exhaustion also fails closed. POSIX no-follow, directory-relative open and descriptor-based enumeration support
+are required.

@@ -27,7 +27,7 @@ pricing, gate) are out of M1 scope.
 | Skip cross-file dedupe                                        | TestRows.test_cross_file_group_is_merged |
 | Accept an agentId that differs from the file name             | TestRows.test_agent_id_must_match_file_name |
 | Take agent_id from the first file                             | TestRows.test_cross_file_owner_conflict |
-| Remove the symlink refusal                                    | TestPaths.test_is_reparse_pure; test_reparse_points_refused |
+| Remove the symlink refusal                                    | TestPaths.test_reparse_points_refused |
 | Pick one prompt id when two tool results disagree             | TestRows.test_two_prompt_ids_are_a_conflict |
 | Bytes depend on file order or line order inside a group       | TestDeterminism |
 | Drop the strict UTF-8 decode (lone surrogate bytes)           | TestEdgeRules.test_lone_surrogate_bytes_and_escape |
@@ -1166,7 +1166,7 @@ class TestAst(unittest.TestCase):
                 imports |= {alias.name for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 froms.add((node.module, node.level))
-        self.assertEqual(imports, {"datetime", "hashlib", "json", "os", "re", "stat", "ctypes", "ctypes.wintypes", "msvcrt"})
+        self.assertEqual(imports, {"contextlib", "datetime", "hashlib", "json", "os", "re", "stat", "ctypes", "ctypes.wintypes", "msvcrt", "ntpath"})
         self.assertEqual(froms, {("__future__", 0), (None, 1)})
         names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 1
                  for alias in node.names}
@@ -1360,23 +1360,16 @@ class TestDeterminism(unittest.TestCase):
 
     def test_directory_listing_order_is_irrelevant(self):
         baseline = bytes_of(read_fixture())
-        real = os.scandir
+        backend = reader._WindowsPaths if os.name == "nt" else reader._PosixPaths
+        real = backend.names
 
-        class Reversed:
-            def __init__(self, handle):
-                self.handle = handle
+        def reversed_names(*args):
+            return list(reversed(real(*args)))
 
-            def __enter__(self):
-                self.entries = list(self.handle.__enter__())[::-1]
-                return iter(self.entries)
+        replacement = reversed_names if os.name == "nt" else staticmethod(reversed_names)
+        with mock.patch.object(backend, "names", replacement):
+            self.assertEqual(bytes_of(read_fixture()), baseline)
 
-            def __exit__(self, *args):
-                return self.handle.__exit__(*args)
-
-        with mock.patch.object(reader.os, "scandir", lambda path: Reversed(real(path))):
-            with mock.patch.object(reader, "_names",
-                                   lambda path: [e.name for e in reversed(list(real(path)))]):
-                self.assertEqual(bytes_of(read_fixture()), baseline)
 
 
 class TestGolden(unittest.TestCase):
@@ -1549,18 +1542,11 @@ class TestCaps(unittest.TestCase):
             self.assertEqual(refusal_code(mini.read), "file_too_large")
         # The size is also enforced while reading (a file that grew after it was measured).
         size = os.path.getsize(mini.main)
-        real = os.lstat
-
-        def small_lstat(path):
-            result = real(path)
-            if path.endswith(SID + ".jsonl"):
-                return SimpleNamespace(st_mode=result.st_mode, st_size=1, st_file_attributes=0)
-            return result
-
-        with mock.patch.object(reader, "MAX_FILE_BYTES", size - 1), mock.patch.object(reader.os, "lstat", small_lstat):
-            self.assertEqual(refusal_code(mini.read), "file_too_large")
-        with mock.patch.object(reader, "MAX_FILE_BYTES", size), mock.patch.object(reader.os, "lstat", small_lstat):
-            self.assertIsNone(refusal_code(mini.read))
+        # A pinned object can grow after its validated size is recorded.
+        pinned = SimpleNamespace(size=1, stream=lambda: contextlib.closing(io.BytesIO(jl(asst("msg_grow")))))
+        item = reader._Input(("synthetic",), "main", None, pinned)
+        with mock.patch.object(reader, "MAX_FILE_BYTES", 1):
+            self.assertEqual(refusal_code(lambda: reader._read_file(item, SID, {}, [0])), "file_too_large")
 
     def test_total_cap(self):
         tree = fixture_tree()
@@ -1573,17 +1559,10 @@ class TestCaps(unittest.TestCase):
         with mock.patch.object(reader, "MAX_TOTAL_BYTES", total - 1):
             self.assertEqual(refusal_code(read_fixture), "input_too_large")
         # While reading: the pre-check sees small sizes, the bytes read exceed the cap.
-        real = os.lstat
-
-        def small_lstat(path):
-            result = real(path)
-            return SimpleNamespace(st_mode=result.st_mode, st_size=1, st_file_attributes=0)
-
-        with mock.patch.object(reader.os, "lstat", small_lstat):
-            with mock.patch.object(reader, "MAX_TOTAL_BYTES", total):
-                self.assertIsNone(refusal_code(read_fixture))
-            with mock.patch.object(reader, "MAX_TOTAL_BYTES", total - 1):
-                self.assertEqual(refusal_code(read_fixture), "input_too_large")
+        pinned = SimpleNamespace(size=1, stream=lambda: contextlib.closing(io.BytesIO(b"xx\n")))
+        item = reader._Input(("synthetic",), "main", None, pinned)
+        with mock.patch.object(reader, "MAX_TOTAL_BYTES", 2):
+            self.assertEqual(refusal_code(lambda: reader._read_file(item, SID, {}, [0])), "input_too_large")
 
     def test_subagent_file_cap(self):
         # Both layouts count together: the fixture has one flat and one workflow file.
@@ -1660,23 +1639,6 @@ def make_link(link, target, directory):
 
 
 class TestPaths(unittest.TestCase):
-    def test_is_reparse_pure(self):
-        self.assertTrue(reader._is_reparse(SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)))
-        self.assertTrue(reader._is_reparse(SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)))
-        self.assertTrue(reader._is_reparse(SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x420)))
-        self.assertFalse(reader._is_reparse(SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x20)))
-        self.assertFalse(reader._is_reparse(SimpleNamespace(st_mode=stat.S_IFREG)))
-        for st, code in ((SimpleNamespace(st_mode=stat.S_IFLNK, st_size=1), "input_not_regular"),
-                         (SimpleNamespace(st_mode=stat.S_IFREG, st_size=1, st_file_attributes=0x400), "input_not_regular")):
-            with mock.patch.object(reader.os, "lstat", lambda path, st=st: st):
-                self.assertEqual(refusal_code(lambda: reader._regular_file("x")), code)
-        with mock.patch.object(reader.os, "lstat", lambda path: SimpleNamespace(st_mode=stat.S_IFDIR, st_size=0)):
-            self.assertEqual(refusal_code(lambda: reader._regular_file("x")), "input_not_regular")
-            self.assertIsNone(refusal_code(lambda: reader._plain_dir("x")))
-        with mock.patch.object(reader.os, "lstat",
-                               lambda path: SimpleNamespace(st_mode=stat.S_IFDIR, st_size=0, st_file_attributes=0x410)):
-            self.assertEqual(refusal_code(lambda: reader._plain_dir("x")), "input_not_regular")
-
     def test_reparse_points_refused(self):
         root = make_tmp("cu_links_")
         real_main = os.path.join(root, "real")
@@ -1882,22 +1844,106 @@ class TestPaths(unittest.TestCase):
 
 
 class TestSafeFinalOpen(unittest.TestCase):
-    def test_open_checks_and_reads_same_handle(self):
-        with tempfile.TemporaryDirectory() as root:
-            path = os.path.join(root, "ordinary.jsonl")
-            with open(path, "wb") as out:
-                out.write(b"synthetic\n")
-            stream, size = reader._open_regular(path)
-            with stream:
-                self.assertEqual(size, 10)
-                self.assertEqual(stream.read(), b"synthetic\n")
-            with self.assertRaises(reader.ReaderError):
-                reader._open_regular(root)
+    def test_stream_uses_pinned_object_and_closes(self):
+        events = []
 
-    def test_capability_failure_maps_to_fixed_refusal(self):
-        with mock.patch.object(reader, "_open_regular", side_effect=OSError):
-            item = reader._Input("synthetic", "main", None, 0)
-            self.assertEqual(refusal_code(lambda: reader._read_file(item, SID, {}, [0])),
+        @contextlib.contextmanager
+        def stream():
+            events.append("stream")
+            try:
+                yield io.BytesIO(b"synthetic\n")
+            finally:
+                events.append("closed")
+
+        item = reader._Input(("synthetic",), "main", None,
+                             SimpleNamespace(size=10, stream=stream))
+        counters = {name: 0 for name in _vocab.COUNTER_NAMES}
+        reader._read_file(item, SID, counters, [0])
+        self.assertEqual(events, ["stream", "closed"])
+
+    def test_invalid_backend_names_fail_closed(self):
+        for name in ("", ".", "..", "a/b", "a\x00b") + (("a\\b",) if os.name == "nt" else ()):
+            self.assertEqual(refusal_code(lambda: reader._child_name(name)), "input_unreadable")
+
+    def test_reservations_close_on_success_and_preflight_refusal(self):
+        events = []
+
+        class Backend:
+            @staticmethod
+            def anchor(path):
+                @contextlib.contextmanager
+                def root():
+                    events.append("root-open")
+                    try:
+                        yield "root"
+                    finally:
+                        events.append("root-close")
+                return root(), ("main",)
+
+            @staticmethod
+            @contextlib.contextmanager
+            def file(parent, name):
+                events.append("file-open")
+                @contextlib.contextmanager
+                def stream():
+                    events.append("stream-open")
+                    try:
+                        yield io.BytesIO(jl())
+                    finally:
+                        events.append("stream-close")
+                try:
+                    yield SimpleNamespace(size=1, stream=stream)
+                finally:
+                    events.append("file-close")
+
+        backend_name = "_WindowsPaths" if os.name == "nt" else "_PosixPaths"
+        with mock.patch.object(reader, backend_name, Backend, create=True):
+            reader.read_session(SID, "main")
+            self.assertEqual(events, ["root-open", "file-open", "root-close",
+                                      "stream-open", "stream-close", "file-close"])
+            events.clear()
+            with mock.patch.object(reader, "MAX_FILE_BYTES", 0):
+                self.assertEqual(refusal_code(lambda: reader.read_session(SID, "main")), "file_too_large")
+            self.assertEqual(events, ["root-open", "file-open", "root-close", "file-close"])
+
+    def test_dot_components_walk_open_parents(self):
+        events = []
+
+        class Backend:
+            @staticmethod
+            def anchor(path):
+                return contextlib.nullcontext("root"), ("a", ".", "b", "..", "c", "main")
+
+            @staticmethod
+            @contextlib.contextmanager
+            def directory(parent, name, *, optional=False):
+                events.append((parent, name))
+                yield parent + "/" + name
+
+        with contextlib.ExitStack() as stack:
+            parent, parts = reader._open_parent(Backend, "synthetic", stack)
+            self.assertEqual(parent, "root/a/c")
+            self.assertEqual(parts[-1], "main")
+        self.assertEqual(events, [("root", "a"), ("root/a", "b"), ("root/a", "c")])
+
+    def test_ordinary_dot_and_trailing_separator_paths(self):
+        mini = Mini(self, jl())
+        parent = os.path.dirname(mini.main)
+        name = os.path.basename(mini.main)
+        dotted = os.path.join(parent, ".", name)
+        self.assertIsNone(refusal_code(lambda: reader.read_session(SID, dotted)))
+        os.mkdir(os.path.join(parent, "ordinary"))
+        parent_path = os.path.join(parent, "ordinary", "..", name)
+        self.assertIsNone(refusal_code(lambda: reader.read_session(SID, parent_path)))
+        self.assertEqual(refusal_code(lambda: reader.read_session(SID, mini.main + os.sep)),
+                         "input_not_regular")
+        self.assertEqual(refusal_code(lambda: reader.read_session(SID, "")), "input_unreadable")
+        self.assertIsNone(refusal_code(lambda: reader.read_session(SID, mini.main, mini.sub + os.sep)))
+
+    def test_backend_exhaustion_maps_to_fixed_refusal(self):
+        backend = reader._WindowsPaths if os.name == "nt" else reader._PosixPaths
+        with mock.patch.object(backend, "anchor", side_effect=OSError):
+            self.assertEqual(refusal_code(lambda: reader.read_session(SID, "synthetic")),
                              "input_unreadable")
 
 
