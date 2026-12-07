@@ -215,6 +215,11 @@ class Pairing(Base):
             span = tool(spans, A, "x")
             self.assertEqual((span["parentSpanId"], span["attributes"]["agent.role"]), (parent, role))
 
+    def test_fractional_duration_rounds_to_nearest_nanosecond(self):
+        spans, _ = run([line("PostToolUse", t(2), tool_name="Bash", tool_use_id="x", duration_ms=1.005)])
+        span = tool(spans, A, "x")
+        self.assertEqual(span["endTimeUnixNano"] - span["startTimeUnixNano"], 1_005_000)
+
     def test_duration_wins_over_pre_ts(self):
         spans, _ = run([
             line("PreToolUse", t(2, 0), tool_name="Glob", tool_use_id="toolu_a"),
