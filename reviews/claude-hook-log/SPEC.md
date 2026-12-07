@@ -1,7 +1,7 @@
 # Claude Code hook-log import — spec (rev 2, for Kyle)
 
-**Status:** Rev 2, **approved by Kyle 2026-12-04** for build, was
-implemented and reviewed at the pinned PR head. Rev 1 was reviewed by a Fable 5.2 (high) subagent,
+**Status:** Kyle **approved Rev 2 for build on 2026-12-04**. The implementation was reviewed at
+`5de18777028476612262b7f34d3930c4d8d2cf03` and merged in PR #1. Rev 1 was reviewed by a Fable 5.2 (high) subagent,
 verdict REVISE. Each finding (R-01..R-11) is resolved below and
 listed in §9. Kyle decided §3.1 (MCP tool names): option A.
 **Branch:** `claude/claude-hook-log-import-2472a4` (fast-forwarded
