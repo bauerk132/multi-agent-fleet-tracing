@@ -395,15 +395,19 @@ delivering the same file again reports `already_imported` and is safe.
   timestamps. Turn and subagent times come from hook timestamps.
 - No tokens, cost or model.
 - No session-end signal. Re-importing a session that has grown makes a
-  second AgentScope run. The Fleet ledger keeps the first write of every
-  span and records one note per span of the second import: `duplicate_span`
-  for a span that is unchanged, `span_conflict` for one that changed.
-  Growth by new turns only (new spans, every old span unchanged) records
-  `duplicate_span` for the old spans and no conflict. A turn that gains a
-  tool, or a subagent that gains its Stop, records `span_conflict` for each
-  changed span. A direct turn can change when its member subagent gains a
-  Stop; a subagent parented to an Agent tool need not move that turn. The ledger
-  keeps the older version of it. Checked on synthetic input with the real
-  converter and ledger. Import only sessions that are closed.
+  second AgentScope run. The Fleet ledger keeps the first version: each
+  repeated identity in a changed upload produces one `duplicate_span` note
+  if unchanged or one `span_conflict` note if changed; a newly stored span
+  produces neither. Growth by new turns only yields duplicates for old spans
+  and no conflicts. A turn changes only if its own direct-member rollup
+  changes. A direct member subagent gaining its Stop can change that turn;
+  a subagent parented to an Agent tool need not. In one synthetic example,
+  an open Agent tool gained its Post as its subagent gained its Stop,
+  changing the tool, subagent and turn. An open tool gaining its Post in
+  another example produced two conflicts, for the tool and its turn. A
+  second same-type Start qualifying for the same call produced one conflict
+  when the previously inferred subagent moved to the turn and became
+  `parent-ambiguous`. These examples were checked with the real converter
+  and ledger on synthetic input. Import only sessions that are closed.
 - Parallel subagents of the same type stay `parent-ambiguous` until
   the hook logs a native link.
