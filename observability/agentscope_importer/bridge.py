@@ -1603,9 +1603,26 @@ def _multipart(raw):
     return boundary, body
 
 
-def request_json(url, token=None, method="GET", body=None, content_type=None, attempts=3):
+def _upload_timeout(body):
+    """Seconds to wait on the one import upload POST, scaled to its size.
+
+    A 30 s floor plus 1 s per 64 KiB of request body, capped at 600 s. The
+    16 MiB input cap gives about 286 s. AgentScope parses and stores the
+    whole upload before it answers, so a large import can take far longer
+    than the 5 s every other request gets. Readback GETs keep the default.
+    """
+    return min(600, 30 + len(body) / 65536)
+
+
+def request_json(url, token=None, method="GET", body=None, content_type=None, attempts=3,
+                 timeout=5):
     if isinstance(attempts, bool) or not isinstance(attempts, int) or not 1 <= attempts <= 3:
         raise BridgeError("request attempts must be between one and three")
+    if (
+        isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+        or not timeout > 0 or timeout == float("inf")
+    ):
+        raise BridgeError("request timeout must be a positive number of seconds")
     if token is not None and (
         not isinstance(token, str) or not token or "\r" in token or "\n" in token
     ):
@@ -1619,7 +1636,7 @@ def request_json(url, token=None, method="GET", body=None, content_type=None, at
     for attempt in range(attempts):
         try:
             request = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with opener.open(request, timeout=5) as response:
+            with opener.open(request, timeout=timeout) as response:
                 if response.status not in (200, 201):
                     raise BridgeError("AgentScope returned an unexpected HTTP status", "rejected")
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
@@ -1747,6 +1764,7 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
     status, report = request_json(
         base + "/api/v1/imports", token, method="POST", body=body,
         content_type="multipart/form-data; boundary=" + boundary,
+        timeout=_upload_timeout(body),
     )
     quality, already_imported = _validate_report(report, ids, doc, status=status)
     import_status, persisted_report = request_json(

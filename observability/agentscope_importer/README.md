@@ -104,6 +104,13 @@ python -m agentscope_importer deliver <out.json> --live --producer claude-code -
 hook-log spans under any other producer, before any import or upload. See `CONTRACT.md` §9 for the gate
 rules, the span mapping and the known gaps.
 
+The import upload waits `min(600, 30 + len(body) / 65536)` seconds (a 30 s
+floor plus 1 s per 64 KiB, capped at 10 minutes); readback requests keep a
+5 s timeout. If a large delivery reports `server_unavailable` ("AgentScope
+transport failed"), the import may still have completed on the server.
+Deliver the same file again: it reports `already_imported`, and that is
+safe. See `CONTRACT.md` §9.
+
 The endpoint must be plain HTTP on an explicit literal loopback IP
 (`127.0.0.0/8` or `::1`). DNS names, environment proxies, and redirects are
 refused. Supply the one-launch token through `AGENTSCOPE_TOKEN` or the hidden
