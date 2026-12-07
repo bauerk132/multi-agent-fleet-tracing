@@ -1583,6 +1583,10 @@ def verify_readback(raw, report, run, spans=None, persisted_report=None, run_sum
     return True
 
 
+class _TransportFailure(BridgeError):
+    """An attempt failed before receiving a definite HTTP status."""
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -1666,8 +1670,8 @@ def request_json(url, token=None, method="GET", body=None, content_type=None, at
         ):
             if attempt + 1 < attempts:
                 continue
-            raise BridgeError("AgentScope transport failed", "server_unavailable") from None
-    raise BridgeError("AgentScope transport failed", "server_unavailable")
+            raise _TransportFailure("AgentScope transport failed", "server_unavailable") from None
+    raise _TransportFailure("AgentScope transport failed", "server_unavailable")
 
 
 def _url(base, path, query=None):
@@ -1761,15 +1765,32 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
     validate_artifact(doc, raw)
     ids = predict_target_ids(raw)
     boundary, body = _multipart(raw)
-    status, report = request_json(
-        base + "/api/v1/imports", token, method="POST", body=body,
-        content_type="multipart/form-data; boundary=" + boundary,
-        timeout=_upload_timeout(body),
-    )
-    quality, already_imported = _validate_report(report, ids, doc, status=status)
-    import_status, persisted_report = request_json(
-        base + "/api/v1/imports/" + urllib.parse.quote(ids["import_id"], safe=""), token
-    )
+    recovered = False
+    try:
+        status, report = request_json(
+            base + "/api/v1/imports", token, method="POST", body=body,
+            content_type="multipart/form-data; boundary=" + boundary,
+            timeout=_upload_timeout(body), attempts=1,
+        )
+    except _TransportFailure as original:
+        try:
+            import_status, persisted_report = request_json(
+                base + "/api/v1/imports/" + urllib.parse.quote(ids["import_id"], safe=""),
+                token, attempts=1,
+            )
+        except BridgeError as lookup:
+            if lookup.outcome in ("rejected", "server_unavailable"):
+                raise original from None
+            raise
+        recovered = True
+        report = persisted_report
+        quality, _ = _validate_report(report, ids, doc)
+        already_imported = True
+    else:
+        quality, already_imported = _validate_report(report, ids, doc, status=status)
+        import_status, persisted_report = request_json(
+            base + "/api/v1/imports/" + urllib.parse.quote(ids["import_id"], safe=""), token
+        )
     if import_status != 200:
         raise BridgeError("persisted import report returned an unexpected status", "readback_failed")
     run_id = ids["runs"][doc["run"]["native_id"]]
@@ -1781,7 +1802,7 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
     run_summary = _read_run_summary(base, run_id, token)
     spans = _read_span_pages(base, run_id, token)
     verify_readback(
-        raw, report, run, spans, persisted_report=persisted_report,
+        raw, report, run, spans, persisted_report=None if recovered else persisted_report,
         run_summary=run_summary,
     )
     outcome = "already_imported" if already_imported else (
@@ -1799,7 +1820,8 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
         "span_count": len(doc["spans"]),
         "verified": True,
         "verification_scope": [
-            "POST and persisted ImportReport identities, quality, warnings, and all 11 counters",
+            ("persisted ImportReport identities, quality, warnings, and all 11 counters" if recovered else
+             "POST and persisted ImportReport identities, quality, warnings, and all 11 counters"),
             "RunDetail id/status/quality/tree mode/capabilities",
             "RunSummary id/status/tree mode and normalized run timestamps",
             "all SpanView identities, parentage, timestamps, duration, status, attributes, LLM/tool/error metadata",

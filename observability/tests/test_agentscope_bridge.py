@@ -772,6 +772,96 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(body.endswith(("\r\n--%s--\r\n" % boundary).encode()))
         self.assertEqual(body.count(raw), 1)
 
+    def test_upload_transport_failure_checks_predicted_id_without_reposting(self):
+        raw = canonical_bytes(canonical_doc())
+        ids = predict_target_ids(raw)
+        run, spans, summary = readback_for(raw)
+        routes = {"/api/v1/imports/" + ids["import_id"]: report_for(raw),
+                  "/api/v1/runs/" + run["id"]: run,
+                  "/api/v1/runs": [summary],
+                  "/api/v1/runs/" + run["id"] + "/spans": spans}
+        calls = []
+        class Response:
+            status = 200
+            def __init__(self, payload): self.payload = json.dumps(payload).encode()
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, size): return self.payload[:size]
+        class Opener:
+            def open(self, request, timeout):
+                path = urllib.parse.urlsplit(request.full_url).path
+                calls.append((request.get_method(), path))
+                if request.get_method() == "POST": raise TimeoutError("synthetic")
+                return Response(routes[path])
+        with patch.object(bridge, "_opener", return_value=Opener()):
+            result = bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
+        self.assertEqual(calls[0], ("POST", "/api/v1/imports"))
+        self.assertEqual(calls[1], ("GET", "/api/v1/imports/" + ids["import_id"]))
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(result["outcome"], "already_imported")
+        self.assertTrue(result["verified"])
+        self.assertTrue(result["already_imported"])
+        self.assertNotIn("POST", result["verification_scope"][0])
+
+    def test_upload_transport_recovery_retains_failure_when_import_is_missing(self):
+        raw = canonical_bytes(canonical_doc())
+        calls = []
+        class Opener:
+            def open(self, request, timeout):
+                calls.append(request.get_method())
+                if request.get_method() == "POST": raise TimeoutError("synthetic")
+                raise urllib.error.HTTPError(request.full_url, 404, "missing", {}, None)
+        with patch.object(bridge, "_opener", return_value=Opener()):
+            with self.assertRaises(BridgeError) as caught:
+                bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
+        self.assertEqual(caught.exception.outcome, "server_unavailable")
+        self.assertEqual(calls, ["POST", "GET"])
+
+    def test_recovery_and_definite_http_failure_classifications(self):
+        raw = canonical_bytes(canonical_doc())
+        ids = predict_target_ids(raw)
+        run, spans, summary = readback_for(raw)
+        for scenario, expected in (("missing", "server_unavailable"), ("unreachable", "server_unavailable"),
+                                   ("auth", "authentication_failed"), ("bad_id", "readback_failed"),
+                                   ("bad_span", "readback_failed"), ("post_400", "rejected"),
+                                   ("post_500", "server_unavailable")):
+            calls = []
+            report = report_for(raw)
+            if scenario == "bad_id": report["import_id"] = "wrong"
+            changed_spans = [dict(span) for span in spans]
+            if scenario == "bad_span": changed_spans[0]["id"] = "wrong"
+            routes = {"/api/v1/imports/" + ids["import_id"]: report,
+                      "/api/v1/runs/" + run["id"]: run,
+                      "/api/v1/runs": [summary],
+                      "/api/v1/runs/" + run["id"] + "/spans": changed_spans}
+            class Response:
+                status = 200
+                def __init__(self, data): self.data = json.dumps(data).encode()
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self, size): return self.data[:size]
+            class Opener:
+                def open(self, request, timeout):
+                    method = request.get_method()
+                    path = urllib.parse.urlsplit(request.full_url).path
+                    calls.append((method, path))
+                    if method == "POST":
+                        if scenario.startswith("post_"):
+                            raise urllib.error.HTTPError(request.full_url, int(scenario[5:]), "error", {}, None)
+                        raise TimeoutError("synthetic")
+                    if len(calls) == 2:
+                        if scenario == "unreachable": raise TimeoutError("synthetic")
+                        if scenario in ("missing", "auth"):
+                            raise urllib.error.HTTPError(request.full_url, 404 if scenario == "missing" else 401, "error", {}, None)
+                    return Response(routes[path])
+            with self.subTest(scenario=scenario), patch.object(bridge, "_opener", return_value=Opener()):
+                with self.assertRaises(BridgeError) as caught:
+                    bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
+                self.assertEqual(caught.exception.outcome, expected)
+                self.assertEqual(sum(method == "POST" for method, _ in calls), 1)
+                if scenario.startswith("post_"): self.assertEqual(len(calls), 1)
+                if scenario in ("missing", "unreachable", "auth"): self.assertEqual(len(calls), 2)
+
     def test_transport_does_not_retry_4xx_or_leak_token(self):
         class FakeOpener:
             calls = 0
