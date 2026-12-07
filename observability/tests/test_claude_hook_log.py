@@ -202,6 +202,19 @@ class Pairing(Base):
         self.assertEqual(span["startTimeUnixNano"], ns_of(2, 100))
         self.assertEqual(span["endTimeUnixNano"], ns_of(2, 500))
 
+    def test_tool_without_duration_clamps_to_post_and_uses_pre_agent(self):
+        spans, _ = run([line("PreToolUse", t(4), tool_name="Bash", tool_use_id="x"),
+                        line("PostToolUse", t(2), tool_name="Bash", tool_use_id="x")])
+        span = tool(spans, A, "x")
+        self.assertEqual((span["startTimeUnixNano"], span["endTimeUnixNano"]), (ns_of(2), ns_of(2)))
+        starts = [line("SubagentStart", t(0), scope="subagent", agent_id=aid, agent_type=typ)
+                  for aid, typ in (("a", "Explore"), ("b", "Plan"))]
+        for pre, post, parent, role in ((dict(scope="subagent", agent_id="a"), dict(scope="subagent", agent_id="b"), sid(A, "agent", "a"), "subagent:Explore"),
+                                        (dict(scope="main"), dict(scope="subagent", agent_id="b"), sid(A, "turn", "p1"), "main")):
+            spans, _ = run(starts + [line("PreToolUse", t(1), tool_name="Bash", tool_use_id="x", **pre), line("PostToolUse", t(2), tool_name="Bash", tool_use_id="x", **post)])
+            span = tool(spans, A, "x")
+            self.assertEqual((span["parentSpanId"], span["attributes"]["agent.role"]), (parent, role))
+
     def test_duration_wins_over_pre_ts(self):
         spans, _ = run([
             line("PreToolUse", t(2, 0), tool_name="Glob", tool_use_id="toolu_a"),
