@@ -1542,7 +1542,7 @@ class TestCaps(unittest.TestCase):
         size = os.path.getsize(mini.main)
         # A pinned object can grow after its validated size is recorded.
         pinned = SimpleNamespace(size=1, stream=lambda: contextlib.closing(io.BytesIO(jl(asst("msg_grow")))))
-        item = reader._Input(("synthetic",), "main", None, pinned)
+        item = reader._Input("main", None, pinned)
         with mock.patch.object(reader, "MAX_FILE_BYTES", 1):
             self.assertEqual(refusal_code(lambda: reader._read_file(item, SID, {}, [0])), "file_too_large")
 
@@ -1558,7 +1558,7 @@ class TestCaps(unittest.TestCase):
             self.assertEqual(refusal_code(read_fixture), "input_too_large")
         # While reading: the pre-check sees small sizes, the bytes read exceed the cap.
         pinned = SimpleNamespace(size=1, stream=lambda: contextlib.closing(io.BytesIO(b"xx\n")))
-        item = reader._Input(("synthetic",), "main", None, pinned)
+        item = reader._Input("main", None, pinned)
         with mock.patch.object(reader, "MAX_TOTAL_BYTES", 2):
             self.assertEqual(refusal_code(lambda: reader._read_file(item, SID, {}, [0])), "input_too_large")
 
@@ -1861,7 +1861,7 @@ class TestSafeFinalOpen(unittest.TestCase):
             finally:
                 events.append("closed")
 
-        item = reader._Input(("synthetic",), "main", None,
+        item = reader._Input("main", None,
                              SimpleNamespace(size=10, stream=stream))
         counters = {name: 0 for name in _vocab.COUNTER_NAMES}
         reader._read_file(item, SID, counters, [0])
@@ -2036,6 +2036,79 @@ class TestSafeFinalOpen(unittest.TestCase):
             self.assertEqual(parent, "root/a/c")
             self.assertEqual(parts[-1], "main")
         self.assertEqual(events, [("root", "a"), ("root/a", "b"), ("root/a", "c")])
+
+    def _record_directory_walk(self, parts, fail_at=None):
+        events, active, peak = [], set(), [0]
+
+        class Backend:
+            @staticmethod
+            def anchor(path):
+                return opened("root", None), tuple(parts)
+
+            @staticmethod
+            def directory(parent, name, *, optional=False):
+                self.assertIn(parent, active)
+                events.append(("open", parent, name))
+                if name == fail_at:
+                    raise OSError("synthetic failure")
+                return opened(parent + "/" + name, parent)
+
+        @contextlib.contextmanager
+        def opened(handle, parent):
+            self.assertNotIn(handle, active)
+            active.add(handle)
+            peak[0] = max(peak[0], len(active))
+            try:
+                yield handle
+            finally:
+                active.remove(handle)
+                events.append(("close", handle))
+
+        return Backend, events, active, peak
+
+    def test_walk_repeated_returns_close_each_directory_promptly(self):
+        backend, events, active, peak = self._record_directory_walk(
+            [part for _ in range(24) for part in ("a", "..")] + ["main"])
+        with contextlib.ExitStack() as stack:
+            parent, _ = reader._open_parent(backend, "synthetic", stack)
+            self.assertEqual(parent, "root")
+            self.assertEqual(peak[0], 2)
+            self.assertEqual(events, [(event, *args) for _ in range(24)
+                                      for event, args in (("open", ("root", "a")),
+                                                          ("close", ("root/a",)))])
+        self.assertEqual(events[-1], ("close", "root"))
+        self.assertFalse(active)
+
+    def test_walk_discards_obsolete_ancestors_before_later_return(self):
+        prefix = ["d%d" % n for n in range(12)]
+        backend, events, active, peak = self._record_directory_walk(
+            prefix + [".."] * 11 + ["branch", "main"])
+        with contextlib.ExitStack() as stack:
+            parent, _ = reader._open_parent(backend, "synthetic", stack)
+            self.assertEqual(parent, "root/d0/branch")
+            self.assertLessEqual(peak[0], 3)
+            self.assertEqual(active, {parent})
+            opened = [(e[1], e[2]) for e in events if e[0] == "open"]
+            expected = []
+            current = "root"
+            for name in prefix:
+                expected.append((current, name))
+                current += "/" + name
+            expected.append(("root/d0", "branch"))
+            self.assertEqual(opened, expected)
+        self.assertFalse(active)
+
+    def test_walk_open_failure_closes_all_remaining_contexts(self):
+        backend, events, active, _ = self._record_directory_walk(
+            ["a", "b", "..", "fail", "main"], fail_at="fail")
+        with contextlib.ExitStack() as stack:
+            with self.assertRaises(OSError):
+                reader._open_parent(backend, "synthetic", stack)
+            self.assertFalse(active)
+        closes = [event[1] for event in events if event[0] == "close"]
+        self.assertCountEqual(closes, ["root/a/b", "root/a", "root"])
+        self.assertLess(events.index(("close", "root/a/b")),
+                        events.index(("open", "root/a", "fail")))
 
     def test_ordinary_dot_and_trailing_separator_paths(self):
         mini = Mini(self, jl())

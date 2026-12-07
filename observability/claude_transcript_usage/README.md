@@ -128,7 +128,10 @@ bytes during reading. The streaming limits remain enforced as bytes are read.
 The reader makes a metadata-only advisory pass, followed by an independent
 pass that re-enumerates and revalidates selections and reads each checked file
 handle immediately. It keeps the checked main parent and subagent root open,
-with only bounded transient directory and file handles. The advisory pass does
-not establish file identity across passes; streaming limits also cover growth.
+with transient directory and file handles. Path traversal retains checked
+ancestors until their last use. Simple path depth and sequential detours do not
+by themselves increase the peak. Nested returns to distinct ancestors can
+require additional simultaneous directory handles. The advisory pass does not
+establish file identity across passes; streaming limits also cover growth.
 Resource exhaustion fails closed with `input_unreadable`. POSIX no-follow,
 directory-relative open and descriptor-based enumeration support are required.

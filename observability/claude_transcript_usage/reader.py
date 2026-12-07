@@ -799,10 +799,9 @@ if os.name == "nt":
 
 
 class _Input:
-    __slots__ = ("path", "kind", "agent_id", "size", "file")
+    __slots__ = ("kind", "agent_id", "size", "file")
 
-    def __init__(self, path, kind, agent_id, file):
-        self.path = path
+    def __init__(self, kind, agent_id, file):
         self.kind = kind
         self.agent_id = agent_id
         self.file = file
@@ -811,21 +810,51 @@ class _Input:
 
 def _open_parent(backend, path, stack, *, directory=False):
     root, parts = backend.anchor(path)
-    parents = [stack.enter_context(root)]
-    for part in parts if directory else parts[:-1]:
+    components = parts if directory else parts[:-1]
+    # Plan every checked descent and the last use of each checked parent.
+    steps = []
+    ancestry = [0]
+    last_use = {}
+    for part in components:
         if part == ".":
             continue
         if part == "..":
-            if len(parents) > 1:
-                parents.pop()
+            if len(ancestry) > 1:
+                ancestry.pop()
             continue
-        parents.append(stack.enter_context(backend.directory(parents[-1], _child_name(part))))
-    if not directory and (not parts or parts[-1] in (".", "..")):
-        raise ReaderError("input_not_regular")
-    return parents[-1], parts
+        parent_id = ancestry[-1]
+        node_id = len(steps) + 1
+        steps.append((parent_id, part))
+        last_use[parent_id] = node_id
+        ancestry.append(node_id)
+    final_id = ancestry[-1]
+    last_use[final_id] = len(steps) + 1
+
+    with contextlib.ExitStack() as cleanup:
+        def own(context):
+            owner = contextlib.ExitStack()
+            cleanup.callback(owner.close)
+            return owner, owner.enter_context(context)
+
+        live = {0: own(root)}
+        for node_id, (parent_id, part) in enumerate(steps, 1):
+            parent_owner, parent = live[parent_id]
+            owner, child = own(backend.directory(parent, _child_name(part)))
+            live[node_id] = (owner, child)
+            if last_use[parent_id] == node_id:
+                parent_owner.close()
+                del live[parent_id]
+            if node_id not in last_use:
+                owner.close()
+                del live[node_id]
+        if not directory and (not parts or parts[-1] in (".", "..")):
+            raise ReaderError("input_not_regular")
+        owner, final = live[final_id]
+        stack.enter_context(owner.pop_all())
+        return final, parts
 
 
-def _visit_subagents(backend, root, parts, counters, visit):
+def _visit_subagents(backend, root, counters, visit):
     """Discover afresh under checked handles; visit one opened file at a time."""
     # Kind order matches the former global (kind, path) sort without retaining
     # a selection or treating an earlier listing as permission to open a file.
@@ -833,7 +862,7 @@ def _visit_subagents(backend, root, parts, counters, visit):
         _child_name(name)
         match = _vocab.AGENT_FILE_RE.fullmatch(name)
         if match is not None:
-            visit(root, name, parts + (name,), "subagent", match.group(1))
+            visit(root, name, "subagent", match.group(1))
             continue
         if name != "workflows":
             counters["files_ignored_name"] += 1
@@ -857,8 +886,7 @@ def _visit_subagents(backend, root, parts, counters, visit):
                         if match is None:
                             counters["files_ignored_name"] += 1
                             continue
-                        visit(run, file_name, parts + (name, run_name, file_name),
-                              "workflow", match.group(1))
+                        visit(run, file_name, "workflow", match.group(1))
 
 
 # --- reading one file ---------------------------------------------------------------
@@ -933,7 +961,7 @@ def read_session(session, transcript, subagents_dir=None):
             # Advisory metadata only: stable over-limit selections fail before
             # reading content. No identities or selections survive this pass.
             advisory = {"count": 0, "total": 0, "large": False}
-            def check_metadata(parent, name, path, kind, agent_id):
+            def check_metadata(parent, name, kind, agent_id):
                 with backend.file(parent, _child_name(name)) as file:
                     if kind != "main":
                         advisory["count"] += 1
@@ -941,11 +969,11 @@ def read_session(session, transcript, subagents_dir=None):
                             raise ReaderError("too_many_files")
                     advisory["large"] |= file.size > MAX_FILE_BYTES
                     advisory["total"] += file.size
-            check_metadata(parent, parts[-1], parts, "main", None)
-            root, root_parts = (None, None)
+            check_metadata(parent, parts[-1], "main", None)
+            root = None
             if subagents_dir is not None:
-                root, root_parts = _open_parent(backend, subagents_dir, directories, directory=True)
-                _visit_subagents(backend, root, root_parts,
+                root, _ = _open_parent(backend, subagents_dir, directories, directory=True)
+                _visit_subagents(backend, root,
                                  {name: 0 for name in _vocab.COUNTER_NAMES}, check_metadata)
             if advisory["large"]:
                 raise ReaderError("file_too_large")
@@ -956,7 +984,7 @@ def read_session(session, transcript, subagents_dir=None):
             total_bytes = [0]
             records_kept = [0]
             count = [0]
-            def consume(parent, name, path, kind, agent_id):
+            def consume(parent, name, kind, agent_id):
                 with backend.file(parent, _child_name(name)) as file:
                     if kind != "main":
                         count[0] += 1
@@ -966,7 +994,7 @@ def read_session(session, transcript, subagents_dir=None):
                         raise ReaderError("file_too_large")
                     if total_bytes[0] + file.size > MAX_TOTAL_BYTES:
                         raise ReaderError("input_too_large")
-                    item = _Input(path, kind, agent_id, file)
+                    item = _Input(kind, agent_id, file)
                     state, kept, size = _read_file(item, session_id, counters, total_bytes)
                     total_bytes[0] += size
                     records_kept[0] += kept
@@ -984,9 +1012,9 @@ def read_session(session, transcript, subagents_dir=None):
                             if len(groups) > MAX_ROWS:
                                 raise ReaderError("too_many_rows")
                         target.merge_file_group(file_group, agent_id, derived)
-            consume(parent, parts[-1], parts, "main", None)
+            consume(parent, parts[-1], "main", None)
             if root is not None:
-                _visit_subagents(backend, root, root_parts, counters, consume)
+                _visit_subagents(backend, root, counters, consume)
             rows = [_finish_row(key, group, counters) for key, group in groups.items()]
             counters["rows_written"] = len(rows)
             return ReadResult(session_id, counters, rows, records_kept[0])
