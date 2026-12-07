@@ -803,6 +803,10 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(result["verified"])
         self.assertTrue(result["already_imported"])
         self.assertNotIn("POST", result["verification_scope"][0])
+        self.assertEqual(result["import_id"], ids["import_id"])
+        self.assertEqual(result["run_id"], run["id"])
+        self.assertEqual(result["upload_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(result["upload_bytes"], len(raw))
 
     def test_upload_transport_recovery_retains_failure_when_import_is_missing(self):
         raw = canonical_bytes(canonical_doc())
