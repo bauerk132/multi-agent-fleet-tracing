@@ -303,6 +303,18 @@ class Status(Base):
         self.assertEqual(turn(run([ok])[0], A, "p1")["status"], "ok")
         self.assertEqual(turn(run([ok, intr, err])[0], A, "p1")["status"]["code"], 2)
 
+    def test_turn_ordinals_use_earliest_tool_event_and_prompt_tie_break(self):
+        records = [line("PreToolUse", t(1), prompt="pair", tool_name="Bash", tool_use_id="a"),
+                   line("PostToolUse", t(4), prompt="pair", tool_name="Bash", tool_use_id="a"),
+                   line("PreToolUse", t(2), prompt="other", tool_name="Bash", tool_use_id="b")]
+        self.assertEqual(turn(run(records)[0], A, "pair")["attributes"]["turn.id"], "1")
+        records = [line("PreToolUse", t(1), prompt="zulu", tool_name="Bash", tool_use_id="z"),
+                   line("SubagentStart", t(1), prompt="alpha", scope="subagent", agent_id="a", agent_type="Explore")]
+        for order in (records, records[::-1]):
+            spans, _ = run(order)
+            self.assertEqual(turn(spans, A, "alpha")["attributes"]["turn.id"], "1")
+            self.assertEqual(turn(spans, A, "zulu")["attributes"]["turn.id"], "2")
+
     def test_turn_times_are_min_start_max_end_of_members(self):
         span = turn(self.spans, A, "prompt-A1")
         members = [s for s in self.spans if s.get("parentSpanId") == span["spanId"]]
