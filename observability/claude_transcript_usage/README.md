@@ -18,7 +18,7 @@ python -m claude_transcript_usage extract --session <uuid> --transcript <main.js
 
 - The transcript base name must be `<session>.jsonl` (the UUID is compared lower-cased; the extension is exact).
 - `--subagents-dir` is optional. Two shapes are read: `<dir>/agent-<id>.jsonl` and `<dir>/workflows/<run>/agent-<id>.jsonl`. `<id>` and `<run>` match `[A-Za-z0-9_-]{1,64}`. Any other name, or a deeper path, is ignored and counted in `files_ignored_name`. There is no other recursion.
-- `--out` must not exist. The write is atomic (temp file, fsync, `os.replace`).
+- `--out` must not exist. The write uses a sibling temp file and fsync, then publishes atomically without overwriting an existing destination. Unsupported publication filesystems are refused.
 - Symlinks, junctions and reparse points are refused with `input_not_regular`.
 
 ## Exit statuses and refusals
@@ -91,7 +91,7 @@ Mechanical choices where the SPEC is silent (small, listed in the done note):
 - Order of checks per line: bad JSON, oversize, type, skipped type, sessionId, isSidechain, agentId. A skipped type is counted before the session check.
 - Timestamps need `T`, a zone (`Z` or `+hh:mm`), at most 9 fractional digits, and a date from 1970; anything else gives `ts_ns` null. The earliest valid timestamp over a group wins.
 - `speed`: `standard` stays; any other string is `other`; non-string is null. Two files that disagree on model or speed give null plus `rows_model_conflict` or `rows_speed_conflict`.
-- `model` must match `[a-z0-9][a-z0-9._:@+-]{0,63}`; a `[1m]` suffix appears only on `requestedModel` and sets `model_bracket`.
+- `model` must match `[a-z0-9][a-z0-9._:@+-]{0,63}`; a `[1m]` suffix appears only on `requestedModel` and sets `model_bracket`. The sidecar carries accepted model labels and matching subagent file IDs as metadata, including novel labels that meet these rules.
 - Ids match `[A-Za-z0-9_-]{1,128}`; a tool-use id that fails the safe-text rules is dropped and counts once in `rows_field_invalid`.
 - `<synthetic>` responses are dropped before any field or id check.
 - The projection and the stage-two classifier never bind or format an exception: any `Exception` in the per-line function is `records_bad_json`.
@@ -115,3 +115,7 @@ python -m unittest tests.test_claude_transcript_usage -v
 Fixtures are synthetic (`tests/fixtures/claude_transcript_synthetic/`, built by
 `tests/claude_transcript_fixtures.py`). `expected_sidecar.json` is the golden
 output for the committed tree.
+
+### Input path trust boundary
+
+Input parent directories and the directories traversed below the supplied subagents path must remain trusted and stable while reading. The reader checks the final input file using a no-follow open and reads from that checked handle, but directory enumeration and traversal still use pathnames. A directory changed concurrently could therefore redirect traversal; this is not a complete defense against concurrent path replacement. Windows requires file-attribute support on the opened handle, and POSIX requires no-follow and nonblocking open flags.

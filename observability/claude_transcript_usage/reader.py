@@ -192,6 +192,7 @@ def _classify(raw, kind, file_agent_id, session):
 
 def _user_event(rec):
     prompt = _valid_uuid(rec.get("promptId"))
+    invalid = rec.get("promptId") is not None and prompt is None
     results = []
     message = rec.get("message")
     if isinstance(message, dict):
@@ -202,7 +203,9 @@ def _user_event(rec):
                     tool_id = block.get("tool_use_id")
                     if _vocab.is_safe_tool_id(tool_id):
                         results.append(tool_id)
-    return ("user", prompt, tuple(results))
+                    elif tool_id is not None:
+                        invalid = True
+    return ("user", prompt, tuple(results), invalid)
 
 
 def _assistant_event(rec):
@@ -305,7 +308,7 @@ class _Group:
     """One response (message.id, else requestId): per-field max over its lines."""
 
     __slots__ = ("ts_ns", "models", "speeds", "bracket", "tool_ids", "maxes", "invalid",
-                 "zero_lines", "agent_ids", "derived", "position_prompt")
+                 "zero_lines", "agent_ids", "derived", "position_prompt", "position_invalid")
 
     def __init__(self):
         self.ts_ns = None
@@ -319,6 +322,7 @@ class _Group:
         self.agent_ids = set()
         self.derived = []
         self.position_prompt = None
+        self.position_invalid = False
 
     def add_line(self, fields):
         _key, ts_ns, model, speed, bracket, tool_ids, values, invalid = fields
@@ -356,11 +360,13 @@ class _Group:
         self.derived.append(derived)
 
 
-def _derive_prompt(group, tool_results):
+def _derive_prompt(group, tool_results, tool_invalid):
     """SPEC 5.1 inside one file. Returns (prompt_id, basis, conflict)."""
     values = set()
     conflict = False
+    matched_invalid = False
     for tool_id in group.tool_ids:
+        matched_invalid = matched_invalid or tool_invalid.get(tool_id, False)
         found = tool_results.get(tool_id)
         if found is None:
             continue
@@ -368,10 +374,12 @@ def _derive_prompt(group, tool_results):
             conflict = True
         else:
             values.add(found)
+    group.invalid = group.invalid or matched_invalid
     if conflict or len(values) > 1:
         return None, None, True
     if len(values) == 1:
         return next(iter(values)), "tool_result", False
+    group.invalid = group.invalid or group.position_invalid
     if group.position_prompt is None:
         return None, None, False
     return group.position_prompt, "position", False
@@ -382,9 +390,14 @@ class _FileState:
         self.groups = {}
         self.tool_results = {}
         self.last_user_prompt = None
+        self.last_user_invalid = False
+        self.tool_invalid = {}
 
-    def add_user(self, prompt, tool_ids):
+    def add_user(self, prompt, tool_ids, invalid):
         self.last_user_prompt = prompt
+        self.last_user_invalid = invalid
+        for tool_id in tool_ids:
+            self.tool_invalid[tool_id] = self.tool_invalid.get(tool_id, False) or invalid
         if prompt is None:
             return
         for tool_id in tool_ids:
@@ -400,6 +413,7 @@ class _FileState:
         if group is None:
             group = _Group()
             group.position_prompt = self.last_user_prompt
+            group.position_invalid = self.last_user_invalid
             self.groups[key] = group
             if len(self.groups) > MAX_ROWS:
                 raise ReaderError("too_many_rows")
@@ -528,12 +542,89 @@ def _order_files(files):
 # --- reading one file ---------------------------------------------------------------
 
 
+def _open_regular(path):
+    """Open and validate the final object; parent path components remain trusted."""
+    if os.name == "nt":
+        import ctypes
+        import ctypes.wintypes
+        import msvcrt
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = (ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD,
+                           ctypes.wintypes.DWORD, ctypes.wintypes.LPVOID,
+                           ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+                           ctypes.wintypes.HANDLE)
+        create.restype = ctypes.wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = (ctypes.wintypes.HANDLE,)
+        close.restype = ctypes.wintypes.BOOL
+        get_type = kernel.GetFileType
+        get_type.argtypes = (ctypes.wintypes.HANDLE,)
+        get_type.restype = ctypes.wintypes.DWORD
+        info = kernel.GetFileInformationByHandleEx
+        info.argtypes = (ctypes.wintypes.HANDLE, ctypes.c_int,
+                         ctypes.wintypes.LPVOID, ctypes.wintypes.DWORD)
+        info.restype = ctypes.wintypes.BOOL
+
+        class AttributeTagInfo(ctypes.Structure):
+            _fields_ = (("attributes", ctypes.wintypes.DWORD),
+                        ("tag", ctypes.wintypes.DWORD))
+
+        generic_read = 0x80000000
+        share_all = 7
+        open_existing = 3
+        open_reparse_point = 0x00200000
+        backup_semantics = 0x02000000
+        file_type_disk = 1
+        file_attribute_tag_info = 9
+        native = create(path, generic_read, share_all, None, open_existing,
+                        open_reparse_point | backup_semantics, None)
+        if native == ctypes.c_void_p(-1).value:
+            raise ReaderError("input_unreadable")
+        try:
+            if get_type(native) != file_type_disk:
+                raise ReaderError("input_not_regular")
+            attributes = AttributeTagInfo()
+            if not info(native, file_attribute_tag_info, ctypes.byref(attributes),
+                        ctypes.sizeof(attributes)):
+                raise ReaderError("input_unreadable")
+            if attributes.attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ReaderError("input_not_regular")
+            fd = msvcrt.open_osfhandle(native, os.O_RDONLY | os.O_BINARY)
+            native = None  # ownership transferred to fd
+        finally:
+            if native is not None:
+                close(native)
+    else:
+        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+            raise ReaderError("input_unreadable")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReaderError("input_not_regular")
+        if os.name == "nt" and not hasattr(st, "st_file_attributes"):
+            raise ReaderError("input_unreadable")
+        if getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ReaderError("input_not_regular")
+        stream = os.fdopen(fd, "rb")
+        fd = None  # ownership transferred to stream
+        return stream, st.st_size
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def _read_file(item, session, counters, global_state):
     """Read one file line by line. Returns (FileState, kept records, bytes read)."""
     try:
-        handle = open(item.path, "rb")
+        handle, opened_size = _open_regular(item.path)
     except OSError:
         raise ReaderError("input_unreadable")
+    if opened_size > MAX_FILE_BYTES:
+        handle.close()
+        raise ReaderError("file_too_large")
     state = _FileState()
     kept = 0
     size = 0
@@ -551,10 +642,10 @@ def _read_file(item, session, counters, global_state):
             if global_state[0] + size > MAX_TOTAL_BYTES:
                 raise ReaderError("input_too_large")
             counters["records_read"] += 1
-            if len(line) > MAX_LINE_BYTES and not line.endswith(b"\n"):
+            if len(line) > MAX_LINE_BYTES:
                 # Over the line cap: skip to the newline in fixed-size chunks.
                 counters[_OVERSIZE] += 1
-                while True:
+                while not line.endswith(b"\n"):
                     try:
                         chunk = handle.readline(_SKIP_CHUNK)
                     except OSError:
@@ -573,7 +664,7 @@ def _read_file(item, session, counters, global_state):
                 continue
             kept += 1
             if event[0] == "user":
-                state.add_user(event[1], event[2])
+                state.add_user(event[1], event[2], event[3])
             elif event[0] == "assistant":
                 state.add_assistant(event[1])
             elif event[0] == "synthetic":
@@ -620,7 +711,7 @@ def read_session(session, transcript, subagents_dir=None):
         elif item.kind == "workflow":
             counters["files_workflow"] += 1
         for key, file_group in state.groups.items():
-            derived = _derive_prompt(file_group, state.tool_results)
+            derived = _derive_prompt(file_group, state.tool_results, state.tool_invalid)
             target = groups.get(key)
             if target is None:
                 target = _Group()

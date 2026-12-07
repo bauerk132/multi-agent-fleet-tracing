@@ -283,6 +283,35 @@ class TestRows(unittest.TestCase):
         self.assertEqual(c["rows_written"], sum(c[k] for k in (
             "rows_prompt_tool_result", "rows_prompt_position", "rows_prompt_none", "rows_prompt_conflict")))
 
+    def test_approved_model_and_agent_labels_are_output_metadata(self):
+        label = "novel-model_v2:alpha+1"
+        agent = "New_Agent-7"
+        data = jl(usr(P[1], sidechain=True, agent=agent),
+                  asst("msg_a", model=label, sidechain=True, agent=agent))
+        result = Mini(self, b"", flat={agent: data}).read()
+        row = only_row(result)
+        self.assertEqual((row["model"], row["agent_id"]), (label, agent))
+        invalid = Mini(self, jl(usr(P[1]), asst("msg_b", model="Bad label"))).read()
+        self.assertIsNone(only_row(invalid)["model"])
+        self.assertEqual(invalid.counters["rows_field_invalid"], 1)
+
+    def test_user_invalid_metadata_is_scoped_to_consulted_source(self):
+        cases = [
+            (jl(usr("bad"), asst("msg_a")), 1),
+            (jl(usr(P[1], results=("bad id",)), asst("msg_a")), 1),
+            (jl(usr("bad", results=("bad id",)), asst("msg_a")), 1),
+            (jl(usr(None), asst("msg_a")), 0),
+            (jl(usr("bad"), usr(P[1]), asst("msg_a")), 0),
+            (jl(usr(P[1], results=("tool_ok",)), usr("bad"),
+                asst("msg_a", tools=("tool_ok",))), 0),
+            (jl(usr(P[1], results=("tool_ok", "bad id")), usr(P[2]),
+                asst("msg_a", tools=("tool_ok",))), 1),
+        ]
+        for data, expected in cases:
+            with self.subTest(expected=expected, data=data):
+                result = Mini(self, data).read()
+                self.assertEqual(result.counters["rows_field_invalid"], expected)
+
     def test_three_line_group_takes_max(self):
         # Hand total: outputs 10, 25, 40 -> 40; input, cache equal on all lines (sum would give 3000).
         row = rows_by_key(read_fixture())[key_of(fx.M_THREE)]
@@ -1137,7 +1166,7 @@ class TestAst(unittest.TestCase):
                 imports |= {alias.name for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 froms.add((node.module, node.level))
-        self.assertEqual(imports, {"datetime", "hashlib", "json", "os", "re", "stat"})
+        self.assertEqual(imports, {"datetime", "hashlib", "json", "os", "re", "stat", "ctypes", "ctypes.wintypes", "msvcrt"})
         self.assertEqual(froms, {("__future__", 0), (None, 1)})
         names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 1
                  for alias in node.names}
@@ -1406,10 +1435,25 @@ class TestGolden(unittest.TestCase):
         # A failure while moving leaves no temp file.
         out_path2 = os.path.join(out_dir, "second.json")
         argv[-1] = out_path2
-        with mock.patch.object(cli.os, "replace", side_effect=OSError("CANARY")):
+        with mock.patch.object(cli.os, "rename" if os.name == "nt" else "link", side_effect=OSError("CANARY")):
             code, out, err = run_cli(argv)
         self.assertEqual((code, out, err), (2, '{"error": "output_unwritable"}\n', ""))
         self.assertEqual(os.listdir(out_dir), ["usage.json"])
+
+    def test_publication_refuses_existing_and_maps_errors(self):
+        out_dir = make_tmp("cu_publish_")
+        path = os.path.join(out_dir, "result.json")
+        primitive = "rename" if os.name == "nt" else "link"
+        with mock.patch.object(cli.os, primitive, side_effect=FileExistsError()):
+            with self.assertRaises(cli._Refusal) as caught:
+                cli._write_atomic(path, b"new")
+        self.assertEqual(caught.exception.code, "output_exists")
+        self.assertEqual(os.listdir(out_dir), [])
+        with mock.patch.object(cli.os, primitive, side_effect=OSError("failure")):
+            with self.assertRaises(cli._Refusal) as caught:
+                cli._write_atomic(path, b"new")
+        self.assertEqual(caught.exception.code, "output_unwritable")
+        self.assertEqual(os.listdir(out_dir), [])
 
     def test_cli_accepts_an_upper_case_session(self):
         out_dir = make_tmp("cu_upper_")
@@ -1453,21 +1497,39 @@ class TestCaps(unittest.TestCase):
         return data
 
     def test_line_cap(self):
-        for newline in (b"\n", b""):
-            data = self._line(2000) + newline
-            for cap, oversize in ((2000, 0), (2001, 0), (1999, 1)):
-                with mock.patch.object(reader, "MAX_LINE_BYTES", cap):
-                    result = Mini(self, data).read()
-                self.assertEqual(result.counters["records_oversize"], oversize, (cap, newline))
-                self.assertEqual(result.counters["records_read"], 1)
-                self.assertEqual(result.records_kept, 1 - oversize)
+        for newline in (b"\n", b"\r\n", b""):
+            for size_delta in (0, 1):
+                data = self._line(2000 - len(newline) + size_delta) + newline
+                with self.subTest(newline=newline, size_delta=size_delta):
+                    with mock.patch.object(reader, "MAX_LINE_BYTES", 2000):
+                        result = Mini(self, data).read()
+                    self.assertEqual(result.counters["records_oversize"], size_delta)
+                    self.assertEqual(result.counters["records_read"], 1)
+                    self.assertEqual(result.records_kept, 1 - size_delta)
 
     def test_line_cap_continues_after_the_long_line(self):
-        data = self._line(2000) + b"\n" + jl(usr(P[2]), asst("msg_a"))
-        with mock.patch.object(reader, "MAX_LINE_BYTES", 1999):
-            result = Mini(self, data).read()
-        self.assertEqual(result.counters["records_oversize"], 1)
-        self.assertEqual(only_row(result)["prompt_id"], P[2])
+        for body_size in (2000, 2200):
+            with self.subTest(body_size=body_size):
+                data = self._line(body_size) + b"\n" + jl(usr(P[2]), asst("msg_a"))
+                with mock.patch.object(reader, "MAX_LINE_BYTES", 2000), mock.patch.object(reader, "_SKIP_CHUNK", 64):
+                    result = Mini(self, data).read()
+                self.assertEqual(result.counters["records_oversize"], 1)
+                self.assertEqual(result.counters["records_read"], 3)
+                self.assertEqual(only_row(result)["prompt_id"], P[2])
+
+    def test_existing_output_refused_before_reader(self):
+        root = make_tmp("cu_existing_")
+        out_path = os.path.join(root, "usage.json")
+        with open(out_path, "wb") as handle:
+            handle.write(b"keep")
+        tree = fixture_tree()
+        argv = ["extract", "--session", SID, "--transcript", str(tree["main"]), "--out", out_path]
+        with mock.patch.object(reader, "read_session") as read_session:
+            code, out, err = run_cli(argv)
+        read_session.assert_not_called()
+        self.assertEqual((code, out, err), (2, '{"error": "output_exists"}\n', ""))
+        with open(out_path, "rb") as handle:
+            self.assertEqual(handle.read(), b"keep")
 
     def test_five_megabyte_line_is_read_under_the_default_cap(self):
         root = make_tmp("CANARY_big_")
@@ -1817,6 +1879,26 @@ class TestPaths(unittest.TestCase):
             code, text, err = run_cli(argv)
             self.assertNotIn("CANARY", text + err)
             self.assertNotIn(os.path.basename(root), text + err)
+
+
+class TestSafeFinalOpen(unittest.TestCase):
+    def test_open_checks_and_reads_same_handle(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "ordinary.jsonl")
+            with open(path, "wb") as out:
+                out.write(b"synthetic\n")
+            stream, size = reader._open_regular(path)
+            with stream:
+                self.assertEqual(size, 10)
+                self.assertEqual(stream.read(), b"synthetic\n")
+            with self.assertRaises(reader.ReaderError):
+                reader._open_regular(root)
+
+    def test_capability_failure_maps_to_fixed_refusal(self):
+        with mock.patch.object(reader, "_open_regular", side_effect=OSError):
+            item = reader._Input("synthetic", "main", None, 0)
+            self.assertEqual(refusal_code(lambda: reader._read_file(item, SID, {}, [0])),
+                             "input_unreadable")
 
 
 if __name__ == "__main__":
