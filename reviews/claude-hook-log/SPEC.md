@@ -1,7 +1,7 @@
 # Claude Code hook-log import — spec (rev 2, for Kyle)
 
-**Status:** Rev 2, **approved by Kyle 2026-12-04** for build. Not
-implemented. Rev 1 was reviewed by a Fable 5.2 (high) subagent,
+**Status:** Kyle **approved Rev 2 for build on 2026-12-04**. The implementation was reviewed at
+`5de18777028476612262b7f34d3930c4d8d2cf03` and merged in PR #1. Rev 1 was reviewed by a Fable 5.2 (high) subagent,
 verdict REVISE. Each finding (R-01..R-11) is resolved below and
 listed in §9. Kyle decided §3.1 (MCP tool names): option A.
 **Branch:** `claude/claude-hook-log-import-2472a4` (fast-forwarded
@@ -155,9 +155,9 @@ the rule **refuses to guess when there is more than one answer**:
   other way lands in `parent-unmatched`, which is visible and
   correct.
 - An Agent call made by agent X is never a candidate for X's own
-  Start, and an inferred edge that leads back to its own subagent
-  through the caller chain, at any depth, is withdrawn to
-  `parent-unmatched`.
+  Start. In the original inferred caller graph, every edge whose caller
+  chain reaches a cycle is withdrawn to the turn with `parent-unmatched`,
+  including edges feeding into a cycle.
 
 Real sample: Agent Pre :52.226 (`Explore`) and Start :52.546
 (`Explore`) give one candidate each way, so `parent-inferred`. The
@@ -183,8 +183,9 @@ outlives its parent tool span. The bridge and AgentScope accept that
 3. **Sessions span files; no session-end signal (R-07).** Pass every
    date file the session touches to one `convert`. The tool cannot
    tell a session is finished, so re-importing a grown session makes
-   a **second** AgentScope run, and the Fleet ledger records
-   `span_conflict` and keeps the first write. Import yesterday's and
+   a **second** AgentScope run. For repeated identities, the Fleet ledger
+   records `duplicate_span` for unchanged spans and `span_conflict` for
+   changed spans, keeping the first version. New spans get neither note. Import yesterday's and
    older files, or sessions you know are closed. `--session` selects
    one.
 4. **Input content is not visible** (commands, paths). Showing it

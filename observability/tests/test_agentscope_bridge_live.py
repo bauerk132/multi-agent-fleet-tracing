@@ -114,6 +114,70 @@ class LiveBridgeTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
+    def test_unreadable_live_copilot_snapshot_refused_before_ledger_rows(self):
+        normalization = {"records_total": 0, "unreadable_lines": 1}
+        with patch.object(bridge, "_parse_source_snapshot", return_value=("jsonl", ([], 1), [], normalization)), \
+             patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imp, \
+             patch.object(bridge, "_deliver_document") as send:
+            with self.assertRaises(BridgeError) as caught:
+                deliver_snapshot(self.conn, b"placeholder", "copilot", "http://127.0.0.1:8765", "fake-token", live=True)
+        self.assertEqual(caught.exception.outcome, "rejected")
+        imp.assert_not_called()
+        send.assert_not_called()
+        self.assertTrue(all(value == 0 for value in ledger.counts(self.conn).values()))
+
+    def test_live_copilot_jsonl_classification_controls(self):
+        unreadable = b"ordinary unreadable text"
+        span = json.dumps(copilot_spans()[0]).encode()
+        metric = json.dumps({"resource": {"attributes": {}}, "scopeMetrics": [{
+            "scope": {"name": "example"}, "metrics": [{"descriptor": {"name": "duration", "type": "HISTOGRAM"}}]
+        }]}).encode()
+        samples = ((unreadable, 0, 1, 0), (unreadable + b"\n" + span, 1, 1, 0),
+                   (metric + b"\n" + metric, 2, 0, 2))
+        for raw, records, unreadable_count, metrics in samples:
+            with self.subTest(records=records):
+                kind, _, docs, norm = bridge._parse_source_snapshot(raw, "copilot", live=True)
+                self.assertEqual((kind, norm["records_total"], norm["unreadable_lines"], norm["metrics_skipped"]),
+                                 ("jsonl", records, unreadable_count, metrics))
+                if records == 0:
+                    with self.assertRaises(BridgeError) as caught:
+                        deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:8765", "token", live=True)
+                    self.assertEqual(caught.exception.outcome, "rejected")
+                    self.assertTrue(all(value == 0 for value in ledger.counts(self.conn).values()))
+                elif metrics:
+                    result = deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:8765", "token", live=True)
+                    self.assertEqual(result["outcome"], "rejected")
+                else:
+                    self.assertEqual(len(docs), 1)
+                    with patch.object(bridge, "_deliver_document", return_value={
+                        "outcome": "delivered", "quality": "complete", "already_imported": False, "verified": True,
+                    }) as send:
+                        result = deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:8765", "token", live=True)
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(result["live_normalization"]["unreadable_lines"], 1)
+
+    def test_decoder_recursion_fallback_keeps_other_lines_readable(self):
+        normal = json.dumps(copilot_spans()[0])
+        raw = ("sentinel\n" + normal).encode()
+        real_loads = json.loads
+        for failing in ("whole", "line"):
+            def decode(value, *args, **kwargs):
+                if (failing == "whole" and value == raw.decode()) or (failing == "line" and value == "sentinel"):
+                    raise RecursionError("decoder double")
+                return real_loads(value, *args, **kwargs)
+            with self.subTest(failing=failing), patch.object(json, "loads", side_effect=decode):
+                self.assertIsInstance(bridge._carries_hook_log_source(raw), bool)
+                kind, parsed, docs, norm = bridge._parse_source_snapshot(raw, "copilot", live=True)
+                self.assertEqual((kind, parsed[1], norm["unreadable_lines"]), ("jsonl", 1, 1))
+                self.assertEqual(len(parsed[0]), 1)
+                self.assertEqual(len(docs), 1)
+                conn = ledger.open_ledger(":memory:")
+                try:
+                    receipt = bridge.import_bytes(conn, raw, "copilot")
+                    self.assertEqual(receipt["quality"], "partial")
+                finally:
+                    conn.close()
+
     def test_live_renames_copilot_names_and_counts_sanitized_attributes(self):
         kind, _, documents, normalization = bridge._parse_source_snapshot(
             json.dumps(copilot_spans()).encode(), "copilot", live=True
@@ -972,6 +1036,15 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                    and span["attributes"].get("observation.source") == "hook-log"
                    for span in spans)
 
+    def test_jsonl_blank_lines_are_not_counted_as_unreadable(self):
+        spans = hook_log_spans()[:2]
+        raw = self.jsonl(spans[0]) + b"\n\n \t \n" + self.jsonl(spans[1])
+        with patch.object(bridge, "_validate_flat_spans"), patch.object(bridge, "map_spans", return_value={"documents": [], "dropped": []}):
+            kind, parsed, _, normalization = bridge._parse_source_snapshot(raw, "claude-code", live=False, strict=False)
+        self.assertEqual(kind, "jsonl")
+        self.assertEqual(parsed[0], spans)
+        self.assertEqual((parsed[1], normalization["unreadable_lines"]), (0, 0))
+
     def test_the_gate_and_the_parse_agree_on_every_byte_variant(self):
         root = hook_log_spans()[0]
         child = hook_log_spans()[1]
@@ -1011,6 +1084,7 @@ class LiveHookLogBridgeTests(unittest.TestCase):
             # NBSP and \x1f tell a real strip from a no-op. The whole-text
             # json.loads fails on all three, so the per-line path is the one used.
             # Mutants: R14d (gate strip), R14d-parse (parse strip), R14d-both.
+            "NBSP-suffixed hook-log line": (line + "\u00a0".encode("utf-8"), True),
             "NBSP-prefixed hook-log line": (b"\xc2\xa0" + line, True),
             "x1f-prefixed hook-log line": (b"\x1f" + line, True),
             "NBSP-prefixed hook-log line after another source":
@@ -1022,6 +1096,14 @@ class LiveHookLogBridgeTests(unittest.TestCase):
                 parse = self.parse_says_hook_log(raw)
                 self.assertEqual(gate, parse)
                 self.assertEqual(gate, expected)
+
+    def test_gate_decodes_normalized_suffixed_line(self):
+        line = self.jsonl(hook_log_spans()[0])
+        raw = line + "\u00a0".encode("utf-8")
+        real_loads = json.loads
+        with patch.object(bridge.json, "loads", wraps=real_loads) as loads:
+            self.assertTrue(bridge._carries_hook_log_source(raw))
+        self.assertEqual(loads.call_args_list[-1].args[0], line.decode("utf-8"))
 
     # HOOKLOG-TST-6-1: the gate skips blank lines (it must not stop at one).
     # Mutant R14: `continue` to `break` on the blank-line skip in the gate.

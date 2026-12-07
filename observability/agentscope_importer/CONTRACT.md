@@ -305,7 +305,10 @@ becomes one AgentScope run.
 - The producer is `claude-code`. In live delivery no other producer is
   accepted for this source: a snapshot in which any span carries
   `observation.source = "hook-log"` is refused under any other producer
-  before any ledger write or upload, and the message names no value.
+  before any ledger rows are written or any upload, and the message names
+  no value. The CLI can initialize the ledger file and schema before
+  validation. Synthetic-only fixture delivery can use another supported
+  producer such as `copilot`.
 - Every span name is `agent.run` or `tool.exec`. Nothing else.
 - Every attribute key is one of these nine: `agent.name`, `agent.role`,
   `session.id`, `turn.id`, `observation.source`,
@@ -340,19 +343,22 @@ with `+`, for example `end-missing+start-missing`. The values are:
   lines). The start is empty.
 - `parent-inferred`: the subagent's parent edge matched exactly one
   Agent tool call in both directions.
-- `parent-ambiguous`: more than one Agent call could be the parent.
-  The parent is the turn. No pick is made.
+- `parent-ambiguous`: more than one Agent call could be the parent,
+  or one call is a candidate for multiple Starts. The parent is the turn.
+  No pick is made.
 - `parent-unmatched`: no Agent call matched. The parent is the turn.
 
 **The parent edge is inferred, not native.** The hooks never say which
 Agent tool call started which subagent. A link is made only when there
 is exactly one candidate in each direction. A candidate is an Agent
 call in the same session that starts up to 1 s after the subagent
-starts, no more than 10 s before it, and has the same subagent type.
+starts, no more than 10 s before it, and has the same subagent type. An Agent
+call without `subagent_type` matches `general-purpose` only.
 Any other case gets a `parent-*` label and the turn as parent. An
-Agent call is never taken as the parent of a subagent that made that
-call itself or that sits above it in the caller chain: that edge is
-withdrawn to `parent-unmatched`.
+Agent call made by a subagent is never a candidate for its own Start.
+In the original inferred caller graph, every edge whose caller chain
+reaches a cycle is withdrawn to the turn with `parent-unmatched`,
+including edges feeding into a cycle.
 
 **Recorded exception: full MCP tool names.** For this source only,
 `gen_ai.tool.name` carries the full tool name, including `mcp__*`
@@ -367,17 +373,21 @@ exception does not extend to that path.
 `input.subagent_type` is read only to match parents. It is never
 carried.
 
-**Upload timeout.** The import upload POST waits `min(600, 30 + len(body) / 65536)`
-seconds for the answer: a 30 s floor plus 1 s per 64 KiB of upload, capped
-at 10 minutes (the 16 MiB input cap gives about 286 s). Every readback GET
-keeps a 5 s timeout. AgentScope parses and stores the whole upload before
-it answers, so a large session can take longer than the old fixed 5 s: a
-live delivery of 5,001 spans (3.0 MB upload) answered after roughly 15 to
-20 s and 10,000 spans (6.1 MB) after roughly 30 to 40 s on one machine.
-A `server_unavailable` ("AgentScope transport
-failed") after a slow upload can mean the import completed anyway. The
-upload is retried, and the server deduplicates by the predicted ids, so
-delivering the same file again reports `already_imported` and is safe.
+**Upload timeout and recovery.** The bridge sends one upload POST with a
+monotonic deadline of `min(600, 30 + len(body) / 65536)` seconds, including
+multipart framing: a 30 s floor plus 1 s per 64 KiB, capped at 10 minutes.
+A transport failure or timeout triggers one GET attempt for the predicted
+import report. If the persisted report, run detail, run summary and spans
+verify, the per-run outcome is `already_imported` with `verified: true`.
+Each GET attempt has a separate 5 s budget; permitted retries receive fresh
+budgets, and subsequent readbacks are not bounded by the POST deadline.
+After `server_unavailable`, the import may still complete later. A later
+identical delivery that verifies an existing import can report
+`already_imported`.
+
+Prior measurements on one machine: 4,998 spans (about 2.97 MB) took
+3.4–6.0 s for the POST and 11–16.5 s for the whole command; 10,000 spans
+(about 5.95 MB) took 7.0–11.4 s for the POST and 26–37 s end to end.
 
 **Known gaps (SPEC §5).**
 
@@ -389,14 +399,19 @@ delivering the same file again reports `already_imported` and is safe.
   timestamps. Turn and subagent times come from hook timestamps.
 - No tokens, cost or model.
 - No session-end signal. Re-importing a session that has grown makes a
-  second AgentScope run. The Fleet ledger keeps the first write of every
-  span and records one note per span of the second import: `duplicate_span`
-  for a span that is unchanged, `span_conflict` for one that changed.
-  Growth by new turns only (new spans, every old span unchanged) records
-  `duplicate_span` for the old spans and no conflict. A turn that gains a
-  tool, or a subagent that gains its Stop (and the turn above it, whose end
-  moves), records `span_conflict` for each changed span, and the ledger
-  keeps the older version of it. Checked on synthetic input with the real
-  converter and ledger. Import only sessions that are closed.
+  second AgentScope run. The Fleet ledger keeps the first version: each
+  repeated identity in a changed upload produces one `duplicate_span` note
+  if unchanged or one `span_conflict` note if changed; a newly stored span
+  produces neither. Growth by new turns only yields duplicates for old spans
+  and no conflicts. A turn changes only if its own direct-member rollup
+  changes. A direct member subagent gaining its Stop can change that turn;
+  a subagent parented to an Agent tool need not. In one synthetic example,
+  an open Agent tool gained its Post as its subagent gained its Stop,
+  changing the tool, subagent and turn. An open tool gaining its Post in
+  another example produced two conflicts, for the tool and its turn. A
+  second same-type Start qualifying for the same call produced one conflict
+  when the previously inferred subagent moved to the turn and became
+  `parent-ambiguous`. These examples were checked with the real converter
+  and ledger on synthetic input. Import only sessions that are closed.
 - Parallel subagents of the same type stay `parent-ambiguous` until
   the hook logs a native link.

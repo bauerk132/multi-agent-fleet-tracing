@@ -212,6 +212,20 @@ class HookLogProducerGate(unittest.TestCase):
         self.assertEqual(ledger.counts(self.conn)["imports"], 0)
         self.assertIn("producer claude-code", str(caught.exception))
 
+    def test_synthetic_only_accepts_hook_log_with_copilot_producer(self):
+        raw = converter_snapshot()
+        with mock.patch.object(bridge, "_deliver_document", return_value={"quality": "complete"}) as send, \
+                mock.patch.object(bridge, "import_bytes", wraps=bridge.import_bytes) as imported:
+            result = bridge.deliver_snapshot(self.conn, raw, "copilot", "http://127.0.0.1:1", TOKEN, synthetic_only=True)
+        self.assertEqual(result["mode"], "synthetic")
+        self.assertEqual(imported.call_count, 1)
+        self.assertGreater(send.call_count, 0)
+        self.assertEqual(ledger.counts(self.conn)["imports"], 1)
+        for call in send.call_args_list:
+            document = json.loads(call.args[0])
+            self.assertEqual(document["run"]["metadata"]["producer"], "copilot")
+            self.assertTrue(call.kwargs["synthetic_only"])
+
     def test_converter_output_still_delivered_live_under_claude_code(self):
         raw = converter_snapshot()
         raws = [canonical_bytes(doc) for doc in canonical_documents(raw)]

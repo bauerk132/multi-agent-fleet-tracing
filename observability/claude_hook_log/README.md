@@ -17,7 +17,7 @@ python -m agentscope_importer deliver <out.json> --live --producer claude-code -
 
 - Pass every date file a session touches in one call (sessions can cross midnight).
 - `--session` keeps one session. `--out` must not exist yet; the write is atomic.
-- Import only sessions that are closed. There is no session-end signal, and re-importing a session that has grown makes a second AgentScope run. See `agentscope_importer/CONTRACT.md` §9.
+- Before conversion, confirm that you have exited or finished the relevant Claude Code session and check that pending async logging has settled. If unsure the session has ended, defer delivery. File dates or a quiet file alone do not signal session end. Re-importing a grown session makes a second AgentScope run. See `agentscope_importer/CONTRACT.md` §9.
 
 ## Exit statuses and refusals
 
@@ -71,7 +71,7 @@ duplicate, then used or conflicting duplicate.
 - `inputs_not_carried` (field-level): used or conflicting lines of any of the five events that have an `input` key, even a `null` one (dropped).
 - `null_prompt_lines` (field-level): a line of any of the five events whose `prompt_id` is null, absent, empty or not a string. It counts the line even when the other line of its pair supplies the turn, and even when the line ends up as a `conflicting_duplicates`. Which turn a span gets is decided per span kind, not by "any line has a `prompt_id`": a tool span takes the Pre's `prompt_id`, else the Post's; a subagent with a Start takes only its Start's `prompt_id` (its Stop's is ignored); a subagent with no Start (a stop with no Start, or one seen only through its tools, with no Stop either) takes the turn of its earliest tool (by first timestamp, then `tool_use_id`), even if that tool's turn is null, or its Stop's `prompt_id` when it ran no tools. A span left with no turn by that rule joins `turn.id="0"`. A `parent-inferred` subagent hangs under its Agent tool call, not under a turn (its `turn.id` attribute still follows the rule above).
 - `parent_ambiguous`, `parent_inferred`, `parent_unmatched` (span-level, one per subagent with a Start): parent outcomes (SPEC §4). A parent is inferred only when one Agent call and one Start match each other and nothing else.
-- `role_fallbacks` (span-level): counts only a `SubagentStart` whose `agent_type` is missing or unsafe, so its role is `subagent`. A typed `SubagentStop` with no Start is not counted here; it is counted under `trailing_stops`.
+- `role_fallbacks` (span-level): counts a `SubagentStart` whose `agent_type` is missing or unsafe, or whose composed `subagent:<type>` role exceeds 128 characters, causing fallback to `subagent`. A type of 120–128 characters can pass its own 128-character check while the composed role exceeds the cap. A typed `SubagentStop` with no Start is not counted here; it is counted under `trailing_stops`.
 - `tool_name_missing` (span-level, one per tool span): neither the Pre nor the Post has a `tool_name` (absent, null, empty or not a string); `gen_ai.tool.name` omitted. A tool span whose Pre or Post has one is not counted.
 - `tool_name_unsafe` (span-level, one per tool span): the tool name used (the Pre's, or the Post's when the Pre has none) failed the safe-text check; `gen_ai.tool.name` omitted.
 - `tool_use_id_unsafe` (span-level): the `tool_use_id` failed the safe-text check (up to 256 characters); `gen_ai.tool.call.id` omitted. The span is still written.

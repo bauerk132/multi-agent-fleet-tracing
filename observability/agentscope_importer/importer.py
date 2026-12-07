@@ -575,7 +575,7 @@ def import_bytes(conn, raw, producer, settings=None, source="fleet-tracing",
         )
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         parsed = None
     if parsed is not None:
         if isinstance(parsed, dict) and "resourceSpans" in parsed:
@@ -598,7 +598,7 @@ def import_bytes(conn, raw, producer, settings=None, source="fleet-tracing",
             continue
         try:
             item = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             unreadable_lines += 1
             continue
         spans.append(item)

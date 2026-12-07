@@ -4,9 +4,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
@@ -772,6 +774,171 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(body.endswith(("\r\n--%s--\r\n" % boundary).encode()))
         self.assertEqual(body.count(raw), 1)
 
+    def test_upload_transport_failure_checks_predicted_id_without_reposting(self):
+        raw = canonical_bytes(canonical_doc())
+        ids = predict_target_ids(raw)
+        run, spans, summary = readback_for(raw)
+        routes = {"/api/v1/imports/" + ids["import_id"]: report_for(raw),
+                  "/api/v1/runs/" + run["id"]: run,
+                  "/api/v1/runs": [summary],
+                  "/api/v1/runs/" + run["id"] + "/spans": spans}
+        calls = []
+        class Response:
+            status = 200
+            def __init__(self, payload): self.payload = json.dumps(payload).encode()
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, size): return self.payload[:size]
+        class Opener:
+            def open(self, request, timeout):
+                path = urllib.parse.urlsplit(request.full_url).path
+                calls.append((request.get_method(), path))
+                if request.get_method() == "POST": raise TimeoutError("synthetic")
+                return Response(routes[path])
+        with patch.object(bridge, "_opener", return_value=Opener()):
+            result = bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
+        self.assertEqual(calls[0], ("POST", "/api/v1/imports"))
+        self.assertEqual(calls[1], ("GET", "/api/v1/imports/" + ids["import_id"]))
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(result["outcome"], "already_imported")
+        self.assertTrue(result["verified"])
+        self.assertTrue(result["already_imported"])
+        self.assertNotIn("POST", result["verification_scope"][0])
+        self.assertEqual(result["import_id"], ids["import_id"])
+        self.assertEqual(result["run_id"], run["id"])
+        self.assertEqual(result["upload_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(result["upload_bytes"], len(raw))
+
+    def test_upload_transport_recovery_retains_failure_when_import_is_missing(self):
+        raw = canonical_bytes(canonical_doc())
+        calls = []
+        class Opener:
+            def open(self, request, timeout):
+                calls.append(request.get_method())
+                if request.get_method() == "POST": raise TimeoutError("synthetic")
+                raise urllib.error.HTTPError(request.full_url, 404, "missing", {}, None)
+        with patch.object(bridge, "_opener", return_value=Opener()):
+            with self.assertRaises(BridgeError) as caught:
+                bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
+        self.assertEqual(caught.exception.outcome, "server_unavailable")
+        self.assertEqual(calls, ["POST", "GET"])
+
+    def test_deadline_handler_refuses_request_without_deadline(self):
+        request = urllib.request.Request("http://127.0.0.1:8765/api")
+        with patch.object(bridge.socket, "create_connection") as connect:
+            with self.assertRaisesRegex(BridgeError, "HTTP request is missing a deadline"):
+                bridge._opener().open(request, timeout=1)
+        connect.assert_not_called()
+
+    def test_request_deadline_is_shared_across_response_reads(self):
+        clock = [0.0]
+        class Sock:
+            def __init__(self, parts=None, delay=2):
+                self.parts = parts or [b"HTTP/1.1 200 OK\r\n", b"Content-Length: 2\r\n\r\n", b"{}"]
+                self.delay = delay
+                self.timeouts = []
+                self.closed = False
+            def settimeout(self, value): self.timeouts.append(value)
+            def sendall(self, data): pass
+            def setsockopt(self, *args): pass
+            def recv_into(self, buf):
+                clock[0] += self.delay
+                if not self.parts: return 0
+                part = self.parts.pop(0)
+                buf[:len(part)] = part
+                return len(part)
+            def makefile(self, mode, buffering=-1):
+                import io
+                sock = self
+                class Raw(io.RawIOBase):
+                    def readable(self): return True
+                    def readinto(self, buf): return sock.recv_into(buf)
+                return Raw() if buffering == 0 else io.BufferedReader(Raw())
+            def close(self): self.closed = True
+        sock = Sock()
+        with patch.object(bridge.socket, "create_connection", return_value=sock), \
+             patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(BridgeError) as caught:
+                bridge.request_json("http://127.0.0.1:8765/api", attempts=1, timeout=5)
+        self.assertEqual(caught.exception.outcome, "server_unavailable")
+        self.assertTrue(sock.closed)
+        self.assertGreaterEqual(len(sock.timeouts), 2)
+        self.assertGreater(sock.timeouts[0], sock.timeouts[-1])
+        # All time is consumed before the terminating blank header line.
+        clock[0] = 0
+        header_sock = Sock([b"HTTP/1.1 200 OK\r\n", b"Content-Type: application/json\r\n",
+                            b"Content-Length: 2\r\n\r\n", b"{}"])
+        with patch.object(bridge.socket, "create_connection", return_value=header_sock), \
+             patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(BridgeError) as caught:
+                bridge.request_json("http://127.0.0.1:8765/api", attempts=1, timeout=5)
+        self.assertEqual(caught.exception.outcome, "server_unavailable")
+        self.assertTrue(header_sock.closed)
+        self.assertEqual(header_sock.parts, [b"{}"])
+        for parts in ([b"HTTP/1.1 200 OK\r\n", b"Content-Length: 2\r\n\r\n", b"{}"],
+                      [b"HTTP/1.1 200 OK\r\n", b"Transfer-Encoding: chunked\r\n\r\n", b"2\r\n{}\r\n0\r\n\r\n"]):
+            clock[0] = 0
+            sock = Sock(parts, delay=1)
+            with self.subTest(parts=parts), patch.object(bridge.socket, "create_connection", return_value=sock), \
+                 patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+                self.assertEqual(bridge.request_json("http://127.0.0.1:8765/api", attempts=1, timeout=5), (200, {}))
+            self.assertTrue(sock.closed)
+        clock[0] = 0
+        first, second = Sock(delay=2), Sock(delay=1)
+        with patch.object(bridge.socket, "create_connection", side_effect=[first, second]), \
+             patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(bridge.request_json("http://127.0.0.1:8765/api", attempts=2, timeout=5), (200, {}))
+        self.assertTrue(first.closed and second.closed)
+        self.assertGreaterEqual(second.timeouts[0], 5)
+
+    def test_recovery_and_definite_http_failure_classifications(self):
+        raw = canonical_bytes(canonical_doc())
+        ids = predict_target_ids(raw)
+        run, spans, summary = readback_for(raw)
+        for scenario, expected in (("missing", "server_unavailable"), ("unreachable", "server_unavailable"),
+                                   ("auth", "authentication_failed"), ("bad_id", "readback_failed"),
+                                   ("bad_span", "readback_failed"), ("invalid_json", "readback_failed"),
+                                   ("post_400", "rejected"), ("post_500", "server_unavailable")):
+            calls = []
+            report = report_for(raw)
+            if scenario == "bad_id": report["import_id"] = "wrong"
+            changed_spans = [dict(span) for span in spans]
+            if scenario == "bad_span": changed_spans[0]["id"] = "wrong"
+            routes = {"/api/v1/imports/" + ids["import_id"]: report,
+                      "/api/v1/runs/" + run["id"]: run,
+                      "/api/v1/runs": [summary],
+                      "/api/v1/runs/" + run["id"] + "/spans": changed_spans}
+            class Response:
+                status = 200
+                def __init__(self, data): self.data = data
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self, size): return self.data[:size]
+            class Opener:
+                def open(self, request, timeout):
+                    method = request.get_method()
+                    path = urllib.parse.urlsplit(request.full_url).path
+                    calls.append((method, path))
+                    if method == "POST":
+                        if scenario.startswith("post_"):
+                            raise urllib.error.HTTPError(request.full_url, int(scenario[5:]), "error", {}, None)
+                        raise TimeoutError("synthetic")
+                    if len(calls) == 2:
+                        if scenario == "unreachable": raise TimeoutError("synthetic")
+                        if scenario in ("missing", "auth"):
+                            raise urllib.error.HTTPError(request.full_url, 404 if scenario == "missing" else 401, "error", {}, None)
+                        if scenario == "invalid_json":
+                            return Response(b"not JSON")
+                    return Response(json.dumps(routes[path]).encode())
+            with self.subTest(scenario=scenario), patch.object(bridge, "_opener", return_value=Opener()):
+                with self.assertRaises(BridgeError) as caught:
+                    bridge._deliver_document(raw, "http://127.0.0.1:8765", "token", synthetic_only=True)
+                self.assertEqual(caught.exception.outcome, expected)
+                self.assertEqual(sum(method == "POST" for method, _ in calls), 1)
+                if scenario.startswith("post_"): self.assertEqual(len(calls), 1)
+                if scenario in ("missing", "unreachable", "auth", "invalid_json"):
+                    self.assertEqual(len(calls), 2)
+
     def test_transport_does_not_retry_4xx_or_leak_token(self):
         class FakeOpener:
             calls = 0
@@ -919,6 +1086,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual({call[2] for call in calls if call[0] == "GET"}, {5})
 
     def test_upload_timeout_formula_floor_scale_and_cap(self):
+        self.assertEqual(bridge._upload_timeout(b"x" * 98304), 31.5)
         self.assertEqual(bridge._upload_timeout(b""), 30)
         self.assertEqual(bridge._upload_timeout(b"x" * 65536), 31)
         self.assertEqual(bridge._upload_timeout(b"x" * (3 * 1024 * 1024)), 78)

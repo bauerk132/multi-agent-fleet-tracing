@@ -202,6 +202,24 @@ class Pairing(Base):
         self.assertEqual(span["startTimeUnixNano"], ns_of(2, 100))
         self.assertEqual(span["endTimeUnixNano"], ns_of(2, 500))
 
+    def test_tool_without_duration_clamps_to_post_and_uses_pre_agent(self):
+        spans, _ = run([line("PreToolUse", t(4), tool_name="Bash", tool_use_id="x"),
+                        line("PostToolUse", t(2), tool_name="Bash", tool_use_id="x")])
+        span = tool(spans, A, "x")
+        self.assertEqual((span["startTimeUnixNano"], span["endTimeUnixNano"]), (ns_of(2), ns_of(2)))
+        starts = [line("SubagentStart", t(0), scope="subagent", agent_id=aid, agent_type=typ)
+                  for aid, typ in (("a", "Explore"), ("b", "Plan"))]
+        for pre, post, parent, role in ((dict(scope="subagent", agent_id="a"), dict(scope="subagent", agent_id="b"), sid(A, "agent", "a"), "subagent:Explore"),
+                                        (dict(scope="main"), dict(scope="subagent", agent_id="b"), sid(A, "turn", "p1"), "main")):
+            spans, _ = run(starts + [line("PreToolUse", t(1), tool_name="Bash", tool_use_id="x", **pre), line("PostToolUse", t(2), tool_name="Bash", tool_use_id="x", **post)])
+            span = tool(spans, A, "x")
+            self.assertEqual((span["parentSpanId"], span["attributes"]["agent.role"]), (parent, role))
+
+    def test_fractional_duration_rounds_to_nearest_nanosecond(self):
+        spans, _ = run([line("PostToolUse", t(2), tool_name="Bash", tool_use_id="x", duration_ms=1.005)])
+        span = tool(spans, A, "x")
+        self.assertEqual(span["endTimeUnixNano"] - span["startTimeUnixNano"], 1_005_000)
+
     def test_duration_wins_over_pre_ts(self):
         spans, _ = run([
             line("PreToolUse", t(2, 0), tool_name="Glob", tool_use_id="toolu_a"),
@@ -298,9 +316,22 @@ class Status(Base):
                    duration_ms=5, is_interrupt=False, error="x")
         pre = line("PreToolUse", t(3), tool_name="Bash", tool_use_id="toolu_3")
         self.assertEqual(turn(run([ok, intr])[0], A, "p1")["status"], "cancelled")
+        self.assertEqual(turn(run([ok, intr])[0], A, "p1")["attributes"]["error.type"], "Cancelled")
         self.assertEqual(turn(run([ok, pre])[0], A, "p1")["status"], "unknown")
         self.assertEqual(turn(run([ok])[0], A, "p1")["status"], "ok")
         self.assertEqual(turn(run([ok, intr, err])[0], A, "p1")["status"]["code"], 2)
+
+    def test_turn_ordinals_use_earliest_tool_event_and_prompt_tie_break(self):
+        records = [line("PreToolUse", t(1), prompt="pair", tool_name="Bash", tool_use_id="a"),
+                   line("PostToolUse", t(4), prompt="pair", tool_name="Bash", tool_use_id="a"),
+                   line("PreToolUse", t(2), prompt="other", tool_name="Bash", tool_use_id="b")]
+        self.assertEqual(turn(run(records)[0], A, "pair")["attributes"]["turn.id"], "1")
+        records = [line("PreToolUse", t(1), prompt="zulu", tool_name="Bash", tool_use_id="z"),
+                   line("SubagentStart", t(1), prompt="alpha", scope="subagent", agent_id="a", agent_type="Explore")]
+        for order in (records, records[::-1]):
+            spans, _ = run(order)
+            self.assertEqual(turn(spans, A, "alpha")["attributes"]["turn.id"], "1")
+            self.assertEqual(turn(spans, A, "zulu")["attributes"]["turn.id"], "2")
 
     def test_turn_times_are_min_start_max_end_of_members(self):
         span = turn(self.spans, A, "prompt-A1")
@@ -673,6 +704,17 @@ class LassoCycle(unittest.TestCase):
 
 
 class Duplicates(Base):
+    def test_conflicting_duplicate_selects_earlier_timestamp_before_text(self):
+        earlier = line("PreToolUse", t(1), tool_name="Zulu", tool_use_id="x")
+        later = line("PreToolUse", t(2), tool_name="Alpha", tool_use_id="x")
+        self.assertLess(json.dumps(json.loads(later), sort_keys=True), json.dumps(json.loads(earlier), sort_keys=True))
+        for records in ([earlier, later], [later, earlier]):
+            spans, counters = run(records)
+            span = tool(spans, A, "x")
+            self.assertEqual(span["startTimeUnixNano"], ns_of(1))
+            self.assertEqual(span["attributes"]["gen_ai.tool.name"], "Zulu")
+            self.assertEqual(counters["conflicting_duplicates"], 1)
+
     def test_exact_duplicate_collapses(self):
         one = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_d")
         spans, c = run([one, one, one])
@@ -869,6 +911,31 @@ class SessionFilterCase(unittest.TestCase):
 
 class MalformedLines(unittest.TestCase):
     """HOOKLOG-SEC-1-1: one malformed line is counted, never a crash."""
+
+    def test_decoder_recursion_is_one_unreadable_converter_line(self):
+        good = line("PreToolUse", t(1), tool_name="Bash", tool_use_id="toolu_test")
+        real_loads = json.loads
+        def decode(value, *args, **kwargs):
+            if value in ("sentinel", b"sentinel"):
+                raise RecursionError("decoder double")
+            return real_loads(value, *args, **kwargs)
+        with mock.patch.object(json, "loads", side_effect=decode):
+            spans, counters = run([b"sentinel", good])
+        self.assertEqual(counters["lines_unreadable"], 1)
+        self.assertEqual(counters["lines_used"], 1)
+        self.assertNotIn(b"sentinel", convert.serialize(spans))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "input.jsonl")
+            output = os.path.join(tmp, "out.json")
+            with open(source, "wb") as handle:
+                handle.write(b"sentinel\n" + good + b"\n")
+            stdout = io.StringIO()
+            with mock.patch.object(json, "loads", side_effect=decode), contextlib.redirect_stdout(stdout):
+                self.assertEqual(cli.main(["convert", source, "--out", output]), 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual((result["lines_unreadable"], result["lines_used"]), (1, 1))
+            with open(output, "rb") as handle:
+                self.assertNotIn(b"sentinel", handle.read())
 
     def test_non_string_event_is_unreadable(self):
         for event in ([], {}, ["a"], {"a": 1}, 7, 1.5, True, None):
@@ -1217,6 +1284,17 @@ class CliRefusals(unittest.TestCase):
         self.assertRefused(["convert", os.path.join(self.tmp, "missing.jsonl"),
                             "--out", self.out], "input_unreadable")
 
+    def test_directory_and_denied_input_are_unreadable(self):
+        self.assertRefused(["convert", self.tmp, "--out", self.out], "input_unreadable")
+        path = os.path.join(self.tmp, "denied.jsonl")
+        real_open = open
+        def denied(name, *args, **kwargs):
+            if name == path:
+                raise PermissionError("denied")
+            return real_open(name, *args, **kwargs)
+        with mock.patch("builtins.open", side_effect=denied):
+            self.assertRefused(["convert", path, "--out", self.out], "input_unreadable")
+
     def test_output_exists_checked_before_reading(self):
         self.write("out.json", b"keep")
         code, out, _ = self.call(["convert", os.path.join(self.tmp, "missing.jsonl"),
@@ -1224,6 +1302,21 @@ class CliRefusals(unittest.TestCase):
         self.assertEqual((code, json.loads(out)), (2, {"error": "output_exists"}))
         with open(self.out, "rb") as handle:
             self.assertEqual(handle.read(), b"keep")
+
+    def test_dangling_output_path_is_refused_at_both_checks(self):
+        for checks in ([True], [False, True]):
+            with self.subTest(checks=checks), mock.patch.object(cli.os.path, "lexists", side_effect=checks) as lexists, \
+                    mock.patch.object(cli.os.path, "exists", return_value=False), \
+                    mock.patch.object(cli.os, "replace") as replace, \
+                    mock.patch.object(cli, "_read_inputs", wraps=cli._read_inputs) as read:
+                code, out, _ = self.call(["convert", FIX1, "--out", self.out])
+                self.assertEqual((code, json.loads(out)), (2, {"error": "output_exists"}))
+                self.assertEqual(lexists.call_count, len(checks))
+                if len(checks) == 1:
+                    read.assert_not_called()
+                replace.assert_not_called()
+            self.assertFalse(os.path.exists(self.out))
+            self.assertFalse(any(name.endswith(".tmp") for name in os.listdir(self.tmp)))
 
     def test_output_too_large(self):
         with mock.patch.object(cli, "MAX_OUTPUT_BYTES", 10):
@@ -1783,6 +1876,32 @@ class CounterIdentity(unittest.TestCase):
         self.assertEqual(base["inputs_not_carried"], 0)
 
 
+class PairedAgentTiming(unittest.TestCase):
+    def test_subagent_stop_before_start_clamps_span_and_direct_turn(self):
+        kw = dict(scope="subagent", agent_id="ag", agent_type="Explore")
+        spans, counters = run([line("SubagentStart", t(10), **kw),
+                               line("SubagentStop", t(9), **kw)])
+        sub, direct = agent(spans, A, "ag"), turn(spans, A, "p1")
+        for span in (sub, direct):
+            self.assertEqual(span["startTimeUnixNano"], ns_of(10))
+            self.assertEqual(span["endTimeUnixNano"], ns_of(10))
+        self.assertEqual(sub["parentSpanId"], direct["spanId"])
+        self.assertEqual(sub["status"], "ok")
+        for key, value in (("lines_used", 2), ("lines_unreadable", 0),
+                           ("durations_ignored", 0), ("parent_unmatched", 1)):
+            self.assertEqual(counters[key], value)
+
+    def test_ordinary_and_missing_endpoints(self):
+        kw = dict(scope="subagent", agent_id="ag", agent_type="Explore")
+        spans, _ = run([line("SubagentStart", t(9), **kw), line("SubagentStop", t(10), **kw)])
+        self.assertEqual(agent(spans, A, "ag")["startTimeUnixNano"], ns_of(9))
+        self.assertEqual(agent(spans, A, "ag")["endTimeUnixNano"], ns_of(10))
+        for event, missing in (("SubagentStart", "end-missing"), ("SubagentStop", "start-missing")):
+            with self.subTest(event=event):
+                spans, _ = run([line(event, t(9), **kw)])
+                self.assertIn(missing, agent(spans, A, "ag")["attributes"]["observation.completeness"])
+
+
 class StopWithoutStartTurn(unittest.TestCase):
     """HOOKLOG-TST-4-1: a stop with no Start joins its earliest tool's turn."""
 
@@ -1968,6 +2087,17 @@ class BoundaryCaps(unittest.TestCase):
         spans, c = run(lines)
         span = agent(spans, A, "ag1")
         return span["attributes"]["agent.role"], c["role_fallbacks"]
+
+    def test_agent_type_is_checked_before_composed_role(self):
+        original = convert.safe_text
+        checked = []
+        def predicate(value, *args, **kwargs):
+            checked.append(value)
+            return False if value == "Explore" else original(value, *args, **kwargs)
+        with mock.patch.object(convert, "safe_text", side_effect=predicate):
+            role, fallbacks = self.role_of("Explore")
+        self.assertIn("Explore", checked)
+        self.assertEqual((role, fallbacks), ("subagent", 1))
 
     def test_agent_type_119_keeps_its_role_and_120_falls_back(self):
         # The composed role is "subagent:" (9 chars) + type, capped at 128.

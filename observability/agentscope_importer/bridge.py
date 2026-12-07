@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import http.client
 import ipaddress
+import io
 import json
 import math
 import os
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1080,7 +1082,7 @@ def _parse_source_snapshot(raw, producer, live=False, *, strict=False):
     }
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         parsed = None
     if isinstance(parsed, dict) and "schema_version" in parsed and "run" in parsed:
         document_bytes = canonical_bytes(parsed)
@@ -1120,7 +1122,7 @@ def _parse_source_snapshot(raw, producer, live=False, *, strict=False):
             continue
         try:
             spans.append(json.loads(line))
-        except ValueError:
+        except (ValueError, RecursionError):
             unreadable_lines += 1
     if live:
         spans = _normalize_live_records(spans, normalization)
@@ -1583,6 +1585,76 @@ def verify_readback(raw, report, run, spans=None, persisted_report=None, run_sum
     return True
 
 
+class _TransportFailure(BridgeError):
+    """An attempt failed before receiving a definite HTTP status."""
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request deadline expired")
+    return remaining
+
+
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, sock, deadline):
+        self.sock = sock
+        self.deadline = deadline
+        self.raw = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(_remaining(self.deadline))
+        count = self.raw.readinto(buffer)
+        _remaining(self.deadline)
+        return count
+
+    def close(self):
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, deadline):
+        self.sock, self.deadline = sock, deadline
+
+    def makefile(self, mode):
+        return io.BufferedReader(_DeadlineReader(self.sock, self.deadline))
+
+
+class _DeadlineConnection(http.client.HTTPConnection):
+    def __init__(self, host, *, deadline, **kwargs):
+        self.deadline = deadline
+        super().__init__(host, **kwargs)
+        self.response_class = lambda sock, *args, **kw: http.client.HTTPResponse(
+            _DeadlineSocket(sock, self.deadline), *args, **kw)
+
+    def connect(self):
+        self.timeout = _remaining(self.deadline)
+        super().connect()
+        _remaining(self.deadline)
+
+    def send(self, data):
+        if self.sock is None:
+            self.connect()
+        self.sock.settimeout(_remaining(self.deadline))
+        super().send(data)
+        _remaining(self.deadline)
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        deadline = getattr(request, "_fleet_deadline", None)
+        if deadline is None:
+            raise BridgeError("HTTP request is missing a deadline")
+        return self.do_open(lambda host, **kwargs: _DeadlineConnection(
+            host, deadline=deadline, **kwargs), request)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -1590,7 +1662,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _opener():
     # Do not route a local bearer token through environment-configured proxies.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _DeadlineHTTPHandler())
 
 
 def _multipart(raw):
@@ -1635,11 +1707,14 @@ def request_json(url, token=None, method="GET", body=None, content_type=None, at
     opener = _opener()
     for attempt in range(attempts):
         try:
+            deadline = time.monotonic() + timeout
             request = urllib.request.Request(url, data=body, headers=headers, method=method)
+            request._fleet_deadline = deadline
             with opener.open(request, timeout=timeout) as response:
                 if response.status not in (200, 201):
                     raise BridgeError("AgentScope returned an unexpected HTTP status", "rejected")
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
+                _remaining(deadline)
             if len(payload) > MAX_RESPONSE_BYTES:
                 raise BridgeError("AgentScope response exceeds the configured limit", "readback_failed")
             try:
@@ -1666,8 +1741,8 @@ def request_json(url, token=None, method="GET", body=None, content_type=None, at
         ):
             if attempt + 1 < attempts:
                 continue
-            raise BridgeError("AgentScope transport failed", "server_unavailable") from None
-    raise BridgeError("AgentScope transport failed", "server_unavailable")
+            raise _TransportFailure("AgentScope transport failed", "server_unavailable") from None
+    raise _TransportFailure("AgentScope transport failed", "server_unavailable")
 
 
 def _url(base, path, query=None):
@@ -1761,15 +1836,32 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
     validate_artifact(doc, raw)
     ids = predict_target_ids(raw)
     boundary, body = _multipart(raw)
-    status, report = request_json(
-        base + "/api/v1/imports", token, method="POST", body=body,
-        content_type="multipart/form-data; boundary=" + boundary,
-        timeout=_upload_timeout(body),
-    )
-    quality, already_imported = _validate_report(report, ids, doc, status=status)
-    import_status, persisted_report = request_json(
-        base + "/api/v1/imports/" + urllib.parse.quote(ids["import_id"], safe=""), token
-    )
+    recovered = False
+    try:
+        status, report = request_json(
+            base + "/api/v1/imports", token, method="POST", body=body,
+            content_type="multipart/form-data; boundary=" + boundary,
+            timeout=_upload_timeout(body), attempts=1,
+        )
+    except _TransportFailure as original:
+        try:
+            import_status, persisted_report = request_json(
+                base + "/api/v1/imports/" + urllib.parse.quote(ids["import_id"], safe=""),
+                token, attempts=1,
+            )
+        except BridgeError as lookup:
+            if lookup.outcome in ("rejected", "server_unavailable"):
+                raise original from None
+            raise
+        recovered = True
+        report = persisted_report
+        quality, _ = _validate_report(report, ids, doc)
+        already_imported = True
+    else:
+        quality, already_imported = _validate_report(report, ids, doc, status=status)
+        import_status, persisted_report = request_json(
+            base + "/api/v1/imports/" + urllib.parse.quote(ids["import_id"], safe=""), token
+        )
     if import_status != 200:
         raise BridgeError("persisted import report returned an unexpected status", "readback_failed")
     run_id = ids["runs"][doc["run"]["native_id"]]
@@ -1781,7 +1873,7 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
     run_summary = _read_run_summary(base, run_id, token)
     spans = _read_span_pages(base, run_id, token)
     verify_readback(
-        raw, report, run, spans, persisted_report=persisted_report,
+        raw, report, run, spans, persisted_report=None if recovered else persisted_report,
         run_summary=run_summary,
     )
     outcome = "already_imported" if already_imported else (
@@ -1799,7 +1891,8 @@ def _deliver_document(raw, server, token, *, synthetic_only=False, live=False):
         "span_count": len(doc["spans"]),
         "verified": True,
         "verification_scope": [
-            "POST and persisted ImportReport identities, quality, warnings, and all 11 counters",
+            ("persisted ImportReport identities, quality, warnings, and all 11 counters" if recovered else
+             "POST and persisted ImportReport identities, quality, warnings, and all 11 counters"),
             "RunDetail id/status/quality/tree mode/capabilities",
             "RunSummary id/status/tree mode and normalized run timestamps",
             "all SpanView identities, parentage, timestamps, duration, status, attributes, LLM/tool/error metadata",
@@ -2046,6 +2139,10 @@ def deliver_snapshot(conn, raw, producer, server, token, settings=None, *, synth
         source_kind, parsed, documents, normalization = _parse_source_snapshot(
             raw, producer, live=live and producer == "copilot", strict=live
         )
+        if (live and producer == "copilot" and source_kind == "jsonl"
+                and normalization["unreadable_lines"] > 0
+                and normalization["records_total"] == 0):
+            raise BridgeError("live Copilot snapshot contains no readable JSONL records")
         if live and producer == "claude-code":
             _check_live_claude_code_spans(source_kind, parsed)
         for document in documents:
