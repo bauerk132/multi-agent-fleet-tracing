@@ -2072,6 +2072,17 @@ class BoundaryCaps(unittest.TestCase):
         span = agent(spans, A, "ag1")
         return span["attributes"]["agent.role"], c["role_fallbacks"]
 
+    def test_agent_type_is_checked_before_composed_role(self):
+        original = convert.safe_text
+        checked = []
+        def predicate(value, *args, **kwargs):
+            checked.append(value)
+            return False if value == "Explore" else original(value, *args, **kwargs)
+        with mock.patch.object(convert, "safe_text", side_effect=predicate):
+            role, fallbacks = self.role_of("Explore")
+        self.assertIn("Explore", checked)
+        self.assertEqual((role, fallbacks), ("subagent", 1))
+
     def test_agent_type_119_keeps_its_role_and_120_falls_back(self):
         # The composed role is "subagent:" (9 chars) + type, capped at 128.
         role, fallbacks = self.role_of("a" * 119)
