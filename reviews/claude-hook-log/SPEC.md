@@ -155,9 +155,9 @@ the rule **refuses to guess when there is more than one answer**:
   other way lands in `parent-unmatched`, which is visible and
   correct.
 - An Agent call made by agent X is never a candidate for X's own
-  Start, and an inferred edge that leads back to its own subagent
-  through the caller chain, at any depth, is withdrawn to
-  `parent-unmatched`.
+  Start. In the original inferred caller graph, every edge whose caller
+  chain reaches a cycle is withdrawn to the turn with `parent-unmatched`,
+  including edges feeding into a cycle.
 
 Real sample: Agent Pre :52.226 (`Explore`) and Start :52.546
 (`Explore`) give one candidate each way, so `parent-inferred`. The
