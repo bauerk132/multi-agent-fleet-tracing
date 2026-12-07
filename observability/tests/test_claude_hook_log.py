@@ -1287,6 +1287,21 @@ class CliRefusals(unittest.TestCase):
         with open(self.out, "rb") as handle:
             self.assertEqual(handle.read(), b"keep")
 
+    def test_dangling_output_path_is_refused_at_both_checks(self):
+        for checks in ([True], [False, True]):
+            with self.subTest(checks=checks), mock.patch.object(cli.os.path, "lexists", side_effect=checks) as lexists, \
+                    mock.patch.object(cli.os.path, "exists", return_value=False), \
+                    mock.patch.object(cli.os, "replace") as replace, \
+                    mock.patch.object(cli, "_read_inputs", wraps=cli._read_inputs) as read:
+                code, out, _ = self.call(["convert", FIX1, "--out", self.out])
+                self.assertEqual((code, json.loads(out)), (2, {"error": "output_exists"}))
+                self.assertEqual(lexists.call_count, len(checks))
+                if len(checks) == 1:
+                    read.assert_not_called()
+                replace.assert_not_called()
+            self.assertFalse(os.path.exists(self.out))
+            self.assertFalse(any(name.endswith(".tmp") for name in os.listdir(self.tmp)))
+
     def test_output_too_large(self):
         with mock.patch.object(cli, "MAX_OUTPUT_BYTES", 10):
             self.assertRefused(["convert", FIX1, "--out", self.out], "output_too_large")
