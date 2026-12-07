@@ -497,7 +497,7 @@ def _convert_session(sid, records, counters):
                 counters["role_fallbacks"] += 1
             agent["turn"] = s["prompt_id"]
             agent["start_ns"] = s["ts_ns"]
-            agent["end_ns"] = e["ts_ns"] if e else None
+            agent["end_ns"] = max(s["ts_ns"], e["ts_ns"]) if e else None
             if e is None:
                 agent["labels"].add("end-missing")
         else:

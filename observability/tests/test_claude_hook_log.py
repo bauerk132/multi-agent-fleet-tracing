@@ -1783,6 +1783,32 @@ class CounterIdentity(unittest.TestCase):
         self.assertEqual(base["inputs_not_carried"], 0)
 
 
+class PairedAgentTiming(unittest.TestCase):
+    def test_subagent_stop_before_start_clamps_span_and_direct_turn(self):
+        kw = dict(scope="subagent", agent_id="ag", agent_type="Explore")
+        spans, counters = run([line("SubagentStart", t(10), **kw),
+                               line("SubagentStop", t(9), **kw)])
+        sub, direct = agent(spans, A, "ag"), turn(spans, A, "p1")
+        for span in (sub, direct):
+            self.assertEqual(span["startTimeUnixNano"], ns_of(10))
+            self.assertEqual(span["endTimeUnixNano"], ns_of(10))
+        self.assertEqual(sub["parentSpanId"], direct["spanId"])
+        self.assertEqual(sub["status"], "ok")
+        for key, value in (("lines_used", 2), ("lines_unreadable", 0),
+                           ("durations_ignored", 0), ("parent_unmatched", 1)):
+            self.assertEqual(counters[key], value)
+
+    def test_ordinary_and_missing_endpoints(self):
+        kw = dict(scope="subagent", agent_id="ag", agent_type="Explore")
+        spans, _ = run([line("SubagentStart", t(9), **kw), line("SubagentStop", t(10), **kw)])
+        self.assertEqual(agent(spans, A, "ag")["startTimeUnixNano"], ns_of(9))
+        self.assertEqual(agent(spans, A, "ag")["endTimeUnixNano"], ns_of(10))
+        for event, missing in (("SubagentStart", "end-missing"), ("SubagentStop", "start-missing")):
+            with self.subTest(event=event):
+                spans, _ = run([line(event, t(9), **kw)])
+                self.assertIn(missing, agent(spans, A, "ag")["attributes"]["observation.completeness"])
+
+
 class StopWithoutStartTurn(unittest.TestCase):
     """HOOKLOG-TST-4-1: a stop with no Start joins its earliest tool's turn."""
 
