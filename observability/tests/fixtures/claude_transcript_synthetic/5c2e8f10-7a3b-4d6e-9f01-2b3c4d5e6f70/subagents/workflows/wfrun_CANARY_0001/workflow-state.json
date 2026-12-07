@@ -1,0 +1,10 @@
+{
+  "nested": {
+    "CANARY/workflow-state/nested/key": {
+      "CANARY/workflow-state/nested/key/level2": {
+        "CANARY/workflow-state/nested/key/level2/level3": "CANARY/workflow-state/nested/value"
+      }
+    }
+  },
+  "state": "CANARY/workflow-state/state"
+}
