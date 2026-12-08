@@ -19,7 +19,8 @@ python -m claude_transcript_usage extract --session <uuid> --transcript <main.js
 - The transcript base name must be `<session>.jsonl` (the UUID is compared lower-cased; the extension is exact).
 - `--subagents-dir` is optional. Two shapes are read: `<dir>/agent-<id>.jsonl` and `<dir>/workflows/<run>/agent-<id>.jsonl`. `<id>` and `<run>` match `[A-Za-z0-9_-]{1,64}`. Any other name, or a deeper path, is ignored and counted in `files_ignored_name`. There is no other recursion.
 - `--out` must not exist. The write uses a sibling temp file and fsync, then publishes atomically without overwriting an existing destination. Unsupported publication filesystems are refused.
-- Symlinks, junctions and reparse points are refused with `input_not_regular`.
+- The reader refuses symlinks, junctions and reparse points. If the final POSIX no-follow open fails, the reader reports `input_not_regular` when it can confirm a symlink or other nonregular entry and `input_unreadable` otherwise.
+- If a supplied input path contains a symlink or junction, pass the fully resolved path.
 
 ## Exit statuses and refusals
 
@@ -88,7 +89,7 @@ Coordinator rulings (each has a test):
 Mechanical choices where the SPEC is silent (small, listed in the done note):
 
 - A `null` field is absent, not invalid. A wrong-typed field is invalid (`rows_field_invalid`) and treated as absent.
-- Order of checks per line: bad JSON, oversize, type, skipped type, sessionId, isSidechain, agentId. A skipped type is counted before the session check.
+- The reader checks line size before decoding UTF-8 and parsing JSON. It then checks the object and record type, counts skipped types, and checks `sessionId`, `isSidechain` and, for subagent files, `agentId`, in that order.
 - Timestamps need `T`, a zone (`Z` or `+hh:mm`), at most 9 fractional digits, and a date from 1970; anything else gives `ts_ns` null. The earliest valid timestamp over a group wins.
 - `speed`: `standard` stays; any other string is `other`; non-string is null. Two files that disagree on model or speed give null plus `rows_model_conflict` or `rows_speed_conflict`.
 - `model` must match `[a-z0-9][a-z0-9._:@+-]{0,63}`; a `[1m]` suffix appears only on `requestedModel` and sets `model_bracket`. The sidecar carries accepted model labels and matching subagent file IDs as metadata, including novel labels that meet these rules.

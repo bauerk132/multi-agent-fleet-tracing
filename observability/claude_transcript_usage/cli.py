@@ -145,6 +145,6 @@ def main(argv=None):
         return refusal.exit_code
     except Exception:
         # Defence in depth: any other failure is a fixed code, never a traceback or an
-        # echo of input. _write_atomic has already removed its temp file.
+        # echo of input. POSIX temp cleanup after a successful link is best effort.
         print(json.dumps({"error": "internal_error"}, sort_keys=True))
         return EXIT_REFUSED

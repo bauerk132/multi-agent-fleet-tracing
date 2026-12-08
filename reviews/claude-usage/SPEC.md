@@ -1,6 +1,6 @@
-# Claude Code transcript token and usage import: spec (rev 2)
+# Claude Code transcript token and usage import: spec (rev 3)
 
-**Status:** rev 2, M0, **approved by Kyle 2026-12-06** (with O1 answered: also show cost in the AgentScope UI, as a separate AgentScope task). Not implemented; M1 starts only on Kyle's separate go-ahead. Review r1 is applied; see Review resolution (rev 1 → rev 2).
+**Status:** rev 3 incorporates the M1 wording Kyle approved on 2026-12-07 in the M1 G3 decision record. M1 D7 acceptance is pending. Kyle approved rev 2 for M0 on 2026-12-06, including O1 to show cost in the AgentScope UI as a separate AgentScope task. See Review resolution (rev 1 → rev 2).
 **Date:** 2026-12-06. **Task id:** `HLUSAGE` (findings rows `HLUSAGE-<LENS>-<round>-<n>`).
 **Branch:** `claude/charming-golick-cc29d3`.
 **Plan:** `docs/plans/HOOKLOG-token-usage-plan.md`. Option B is chosen: a separate `observability/claude_transcript_usage/` reader with a closed field allow-list writes a usage sidecar (`claude-usage/1`). `python -m claude_hook_log convert --usage <sidecar>` merges it. The bridge live gate accepts the pair `hook-log` + `transcript-usage`.
@@ -115,7 +115,7 @@ Anything not in this table is dropped before the per-line function returns.
 
 **Synthetic records.** `message.model` is first compared to the exact literal `<synthetic>`. On equality the record is dropped, counted `rows_synthetic_dropped`, and no other field of it is checked. Only then is the model regex applied.
 
-A value that fails its check is treated as absent and counted. It is never echoed. A non-`assistant`/`user` record is never inspected beyond `type`.
+A value that fails its check is treated as absent. Section 6 defines when an invalid field counts toward a row. Invalid values are never echoed. A non-`assistant`/`user` record is never inspected beyond `type`.
 
 ### 3.2 Must never leave the reader
 
@@ -129,7 +129,7 @@ Known skipped types, each with its own counter: `system`, `attachment`, `cost-st
 
 Literal counter names: `records_skipped_system`, `records_skipped_attachment`, `records_skipped_cost_state`, `records_skipped_api_request`, `records_skipped_api_request_blob`, `records_skipped_derived_from`, `records_skipped_ai_title`, `records_skipped_queue_operation`, `records_skipped_last_prompt`, `records_skipped_file_history`.
 
-Check order: bad JSON, oversize line, `type`, skipped type, `sessionId`, `isSidechain`, `agentId`. Each record takes the first bucket that fits. `records_read` equals the sum of those buckets plus the assistant and user records kept.
+Check order: oversize line, bad JSON, `type`, skipped type, `sessionId`, `isSidechain`, `agentId`. Each record takes the first bucket that fits. `records_read` equals the sum of those buckets plus the assistant and user records kept.
 
 ### 3.4 Decode-time projection (DECIDED Q7)
 
@@ -145,10 +145,10 @@ Raw line bytes are in memory for one line's decode. "Not held" means no referenc
 
 - The user passes `--session <uuid>`, `--transcript <main.jsonl>`, optional `--subagents-dir <dir>`, `--out`. Explicit paths only (DECIDED Q6).
 - The main file's base name must equal `<session>.jsonl`, compared after lower-casing the UUID.
-- The reader accepts exactly two shapes under `--subagents-dir`: `<subagents-dir>/agent-<id>.jsonl` and `<subagents-dir>/workflows/<run>/agent-<id>.jsonl`. `<id>` matches `^[A-Za-z0-9_-]{1,64}$`. `<run>` matches `^[A-Za-z0-9_-]{1,64}$`. Fixed depth, no other recursion. Any other file or directory name is ignored and counted (`files_ignored_name`). This covers the 13 non-`agent-` files seen in workflow directories.
-- Regular files only. A symlink, junction or reparse point is refused, including the `workflows` and `<run>` directories. Check: `os.lstat`; refuse if `stat.S_ISLNK(mode)` or, on Windows, `st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT`.
-- Caps: 256 MiB per file, 32 MiB per line, 2,000 subagent files (both layouts together), 1 GiB total, 40,000 rows, 16 MiB per sidecar. A breach is a fixed refusal code (§6.1) with no partial output. Line cap: the reader calls `readline(MAX_LINE_BYTES + 1)`; a longer line is skipped to its newline in fixed-size chunks and counted `records_oversize`. All caps are module-level constants read at call time, so tests patch them.
-- Paths are never printed, written to the sidecar or put in an error. `--out` must not exist; the write is atomic (temp file, fsync, `os.replace`).
+- The reader accepts exactly two shapes under `--subagents-dir`: `<subagents-dir>/agent-<id>.jsonl` and `<subagents-dir>/workflows/<run>/agent-<id>.jsonl`. `<id>` matches `^[A-Za-z0-9_-]{1,64}$`. `<run>` matches `^[A-Za-z0-9_-]{1,64}$`. Discovery stops at those depths. The reader skips every unselected name, including links and reparse points, without opening it and counts it in `files_ignored_name`. This covers the 13 non-`agent-` files seen in workflow directories.
+- Starting at the filesystem, drive or share root, the reader opens each component of `--transcript` and `--subagents-dir`, and each component of selected discovery paths, relative to its already checked parent handle. Each open disables link following. The reader checks the opened object for links, reparse points, disk status and the expected type (directory or regular file). It refuses symlinks, junctions and other reparse points on every path it opens, including ancestors. It lists directories and reads files through those same checked handles. Pass fully resolved input paths. When the final POSIX open fails, the reader reports `input_not_regular` if no-follow metadata confirms a symlink or another non-regular object. Otherwise it reports `input_unreadable`.
+- Caps: 256 MiB per file, 32 MiB per line, 2,000 subagent files (both layouts together), 1 GiB total, 40,000 rows, 16 MiB per sidecar. Every cap except the line cap is a fixed refusal (§6.1) with no partial output. The line cap counts the bytes of the physical line, including its LF or CRLF. The reader calls `readline(MAX_LINE_BYTES + 1)`. A line over the line cap is skipped to its newline in fixed-size chunks, counted once in `records_oversize`, and reading continues. All caps are module-level constants read at call time, so tests patch them.
+- Paths are never printed, written to the sidecar or put in an error. The writer fsyncs a sibling temporary file and publishes it atomically and exclusively with `os.rename` on Windows or `os.link` on POSIX. After a successful POSIX link, unlinking the temporary file is best effort. An existing destination yields `output_exists`. On POSIX a filesystem without hard link support yields `output_unwritable`.
 - Windows long paths: 4 files in the probe could not be opened. PROPOSED: the reader opens through the extended-length prefix on Windows and never prints the path. See §14 O6.
 - `agent_transcript_path` in the hook log stays unread and uncarried.
 
@@ -233,7 +233,7 @@ One JSON file. A reviewer can read exactly what crossed the boundary.
 ```
 
 - **Counters (reader):** `files_read`, `files_subagent`, `files_workflow`, `files_ignored_name`, `records_read`, `records_bad_json`, `records_oversize`, the literal `records_skipped_*` names in §3.3, `records_skipped_other`, `records_foreign_session`, `records_sidechain_in_main`, `records_agent_mismatch`, `rows_synthetic_dropped`, `rows_no_id`, `rows_field_invalid`, `group_zero_copies`, `rows_written`, `rows_prompt_tool_result`, `rows_prompt_position`, `rows_prompt_none`, `rows_prompt_conflict`, `rows_model_conflict`, `rows_speed_conflict`, `rows_owner_conflict`. In M4 also `rows_unpriced_model`, `rows_cost_modifier`, `rows_cost_incomplete` (§9).
-- **Counter definitions.** `group_zero_copies` = lines whose six values are all 0 inside a group whose per-field max has any value above 0. `rows_field_invalid` = rows with at least one invalid field, counted once per row. `rows_written` = `rows_prompt_tool_result` + `rows_prompt_position` + `rows_prompt_none` + `rows_prompt_conflict`.
+- **Counter definitions.** `group_zero_copies` = lines whose six values are all 0 inside a group whose per-field max has any value above 0. A row counts once in `rows_field_invalid` if a field of its own assistant records or of any user record consulted to derive a contributing file group's prompt link is invalid. This includes identifiable matched tool-result sources and any positional source consulted as a fallback, even when it yields a null prompt. An invalid user value that no row consults is not counted. `rows_written` = `rows_prompt_tool_result` + `rows_prompt_position` + `rows_prompt_none` + `rows_prompt_conflict`.
 - **Canonical bytes:** UTF-8, sorted keys, compact separators, rows sorted as in §4.8, `tool_use_ids` sorted, trailing newline. Same input gives the same bytes on every run.
 - **Closed key set.** `convert --usage` validates every key and value again with its own copy of the checks, refuses any unknown key, and refuses wrong types. The converter does not import `claude_transcript_usage`; a pin test keeps the two key sets equal.
 - **Validation errors** are fixed codes: `usage_invalid` (schema, key, type, range), `usage_session_mismatch` (`session_id` differs from `--session`). `--usage` requires `--session`.
@@ -548,6 +548,8 @@ Review r1 found 30 rows (1 P1, 21 P2, 8 P3). Each row was applied as written in 
 
 ## 15. Build routing (model-routing-planner, pending Kyle's OK)
 
+**M1 D7 owner override (Kyle, 2026-12-07).** Use fresh GPT reviewers for both M1 D7 rounds, including SEC. This supersedes the rev 2 M1 G3 reviewer plan on line 560, which called for fresh Sonnet lenses and SEC from another vendor. Each reviewer is a fresh agent distinct from the builder. See decision (f) in the M1 G3 decision record.
+
 Prefer Haiku and Sonnet. Opus only on a named signal: a gap in this spec, a root cause after two failed Sonnet fixes, or adjudication of a disputed P1. Every review is a fresh agent, never the builder. Work moves between agents by Hivemind handoff, never a pasted message. The coordinator reviews nothing it built.
 
 | M | Task | Model | Effort | Why | Done check |
@@ -557,11 +559,11 @@ Prefer Haiku and Sonnet. Opus only on a named signal: a gap in this spec, a root
 | M1 | `reader.py`, `_vocab.py`, `sidecar.py`, `cli.py` | Sonnet | high | Trust boundary code; every rule in §3-§6 is fixed | `tests.test_claude_transcript_usage` passes |
 | M1 | Fixture generator and canary fixtures | Haiku | high | Fully specified by §11.1 | Fixtures match the §11.1 list |
 | M1 | G1 checks, review packet | Coordinator | - | Reviews nothing | Full suite, SHAs frozen |
-| M1 | G3 lenses CON, SEC, HON, APP, TST, ZOO | Sonnet each, fresh; SEC by other vendor via handoff | high | Six independent lenses | Findings table; two clean rounds |
+| M1 | G3 lenses CON, SEC, HON, APP, TST, ZOO | Fresh GPT reviewers (D7 owner override above) | high | Six independent lenses | Findings table; two clean rounds |
 | M2 | Converter merge, `usage.py` | Sonnet | high | Join rules in §5 are decided; if not, back to Opus (spec gap) | `tests.test_claude_hook_log` passes |
 | M3 | Gate change and end-to-end tests | Sonnet | high | Gate is a trust boundary | M3 acceptance command passes |
 | M3 | `CONTRACT.md` and README text | Haiku | medium | Doc update from a decided spec | Lines 314, 316, 378 revised; no code changed |
-| M2+M3 | G3 lenses | As M1; APP uses loopback AgentScope with a fresh data dir | high | One gate over the pair | Two clean rounds |
+| M2+M3 | G3 lenses | Fresh Sonnet lenses, with SEC from another vendor by handoff. APP uses loopback AgentScope with a fresh data dir | high | One gate over the pair | Two clean rounds |
 | M4 | `pricing.py`, sidecar cost, converter cost | Sonnet | high | Integer rounding and label rules | Hand-computed fixtures match |
 | M4 | Price table transcription from the public page | Sonnet | medium | Must read the page, not memory | Table matches page |
 | M4 | Price table re-check (fresh) | Haiku | medium | Compare table to page, line by line | Zero differences, or a list |
