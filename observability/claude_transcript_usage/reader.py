@@ -175,7 +175,9 @@ def _classify(raw, kind, file_agent_id, session):
     sid = _valid_uuid(rec.get("sessionId"))
     if sid is None or sid != session:
         return _FOREIGN, None
-    sidechain = rec.get("isSidechain") is True
+    raw_sidechain = rec.get("isSidechain")
+    sidechain = raw_sidechain is True
+    invalid_sidechain = raw_sidechain is not None and not isinstance(raw_sidechain, bool)
     if kind == "main":
         if sidechain:
             return _SIDECHAIN_MAIN, None
@@ -187,13 +189,13 @@ def _classify(raw, kind, file_agent_id, session):
                 or agent != file_agent_id):
             return _AGENT_MISMATCH, None
     if rtype == "user":
-        return None, _user_event(rec)
-    return None, _assistant_event(rec)
+        return None, _user_event(rec, invalid_sidechain)
+    return None, _assistant_event(rec, invalid_sidechain)
 
 
-def _user_event(rec):
+def _user_event(rec, invalid):
     prompt = _valid_uuid(rec.get("promptId"))
-    invalid = rec.get("promptId") is not None and prompt is None
+    invalid = invalid or (rec.get("promptId") is not None and prompt is None)
     results = []
     message = rec.get("message")
     if isinstance(message, dict):
@@ -209,15 +211,13 @@ def _user_event(rec):
     return ("user", prompt, tuple(results), invalid)
 
 
-def _assistant_event(rec):
+def _assistant_event(rec, invalid):
     message = rec.get("message")
     if not isinstance(message, dict):
         message = {}
     model_raw = message.get("model")
     if isinstance(model_raw, str) and model_raw == "<synthetic>":
         return ("synthetic",)
-    invalid = False
-
     message_id = message.get("id")
     request_id = rec.get("requestId")
     message_ok = isinstance(message_id, str) and _vocab.ID_RE.fullmatch(message_id) is not None
@@ -889,6 +889,12 @@ def _visit_subagents(backend, root, counters, visit):
                         visit(run, file_name, "workflow", match.group(1))
 
 
+def _visit_inputs(backend, parent, main_name, root, counters, consume):
+    consume(parent, main_name, "main", None)
+    if root is not None:
+        _visit_subagents(backend, root, counters, consume)
+
+
 # --- reading one file ---------------------------------------------------------------
 
 
@@ -1012,9 +1018,7 @@ def read_session(session, transcript, subagents_dir=None):
                             if len(groups) > MAX_ROWS:
                                 raise ReaderError("too_many_rows")
                         target.merge_file_group(file_group, agent_id, derived)
-            consume(parent, parts[-1], "main", None)
-            if root is not None:
-                _visit_subagents(backend, root, counters, consume)
+            _visit_inputs(backend, parent, parts[-1], root, counters, consume)
             rows = [_finish_row(key, group, counters) for key, group in groups.items()]
             counters["rows_written"] = len(rows)
             return ReadResult(session_id, counters, rows, records_kept[0])

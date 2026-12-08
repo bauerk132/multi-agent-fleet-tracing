@@ -79,7 +79,7 @@ EXPECTED_COUNTERS = {
     "records_skipped_derived_from": 1, "records_skipped_file_history": 2,
     "records_skipped_last_prompt": 1, "records_skipped_other": 1,
     "records_skipped_queue_operation": 1, "records_skipped_system": 2,
-    "rows_field_invalid": 12, "rows_model_conflict": 0, "rows_no_id": 1,
+    "rows_field_invalid": 13, "rows_model_conflict": 0, "rows_no_id": 1,
     "rows_owner_conflict": 1, "rows_prompt_conflict": 1, "rows_prompt_none": 1,
     "rows_prompt_position": 28, "rows_prompt_tool_result": 5, "rows_speed_conflict": 0,
     "rows_synthetic_dropped": 1, "rows_written": 35,
@@ -252,6 +252,33 @@ def only_row(result):
 # =========================================================================================
 # Rows, dedupe and the turn join (SPEC 4 and 5.1)
 # =========================================================================================
+
+
+class TestRoutingInvalidAccounting(unittest.TestCase):
+    def test_invalid_sidechain_counts_only_on_consulted_rows(self):
+        cases = (
+            (jl(usr(P[1]), asst("msg_a", extra={"isSidechain": "false"})), 1, P[1], "position"),
+            (jl(usr(P[1], extra={"isSidechain": 1}), asst("msg_a")), 1, P[1], "position"),
+            (jl(usr(P[1], extra={"isSidechain": "bad"}), usr(P[2]), asst("msg_a")), 0, P[2], "position"),
+            (jl(usr(P[1], extra={"isSidechain": []}),
+                asst("msg_a", extra={"isSidechain": "bad", "timestamp": "bad"})), 1, P[1], "position"),
+            (jl(asst("msg_a", tools=("toolu_1",)),
+                usr(P[2], results=("toolu_1",), extra={"isSidechain": "bad"})), 1, P[2], "tool_result"),
+        )
+        for data, expected, prompt, basis in cases:
+            with self.subTest(data=data):
+                mini = Mini(self, data)
+                out = os.path.join(mini.root, "out.json")
+                code, stdout, stderr = run_cli(["extract", "--session", SID,
+                    "--transcript", mini.main, "--subagents-dir", mini.sub, "--out", out])
+                self.assertEqual((code, stderr), (0, ""))
+                with open(out, "rb") as handle:
+                    doc = json.load(handle)
+                self.assertEqual(json.loads(stdout)["rows_field_invalid"], expected)
+                self.assertEqual(doc["counters"]["rows_field_invalid"], expected)
+                self.assertEqual(len(doc["rows"]), 1)
+                self.assertEqual((doc["rows"][0]["prompt_id"], doc["rows"][0]["prompt_id_basis"]),
+                                 (prompt, basis))
 
 
 class TestRows(unittest.TestCase):
@@ -1355,6 +1382,43 @@ class TestDeterminism(unittest.TestCase):
             shuffled = list(lines)
             rng.shuffle(shuffled)
             self.assertEqual(bytes_of(Mini(self, b"".join(shuffled)).read()), baseline)
+
+    def test_actual_file_consumption_reverse_has_identical_output(self):
+        mini = Mini(self, jl(usr(P[1]), asst("msg_shared", inp=3, out=8)),
+                    flat={"aaa": jl(usr(P[1], sidechain=True, agent="aaa"),
+                                    asst("msg_shared", inp=7, out=2, sidechain=True, agent="aaa"))},
+                    workflow={("run1", "bbb"): jl(usr(P[1], sidechain=True, agent="bbb"),
+                                    asst("msg_shared", inp=5, out=6, sidechain=True, agent="bbb"))})
+        original = reader._read_file
+        orders = []
+        def read_with_trace():
+            seen = []
+            def trace(item, *args):
+                seen.append(item.kind)
+                return original(item, *args)
+            with mock.patch.object(reader, "_read_file", side_effect=trace):
+                result = mini.read()
+            orders.append(seen)
+            return result
+        baseline = read_with_trace()
+        def reverse(backend, parent, main_name, root, counters, consume):
+            with backend.directory(root, "workflows") as workflows:
+                with backend.directory(workflows, "run1") as run:
+                    consume(run, "agent-bbb.jsonl", "workflow", "bbb")
+            consume(root, "agent-aaa.jsonl", "subagent", "aaa")
+            consume(parent, main_name, "main", None)
+        with mock.patch.object(reader, "_visit_inputs", reverse, create=True):
+            reversed_result = read_with_trace()
+        self.assertEqual(orders, [["main", "subagent", "workflow"],
+                                  ["workflow", "subagent", "main"]])
+        self.assertEqual(bytes_of(baseline), bytes_of(reversed_result))
+        self.assertEqual(baseline.counters, reversed_result.counters)
+        self.assertEqual(baseline.records_kept, 6)
+        self.assertEqual(baseline.records_kept, reversed_result.records_kept)
+        row = only_row(baseline)
+        self.assertEqual((row["input"], row["output"], row["prompt_id"]), (7, 8, None))
+        self.assertIsNone(row["agent_id"])
+        self.assertEqual(baseline.counters["rows_owner_conflict"], 1)
 
     def test_directory_listing_order_is_irrelevant(self):
         baseline = bytes_of(read_fixture())
