@@ -100,6 +100,7 @@ observability/
   hermes_plugin/              UNVERIFIED stubs only — do not install
   examples/                   staged doc examples only — unverified
   claude_hook_log/            Claude Code hook logs to flat fleet spans (see its README)
+  claude_transcript_usage/    Claude Code transcript token usage to a claude-usage/1 sidecar (see its README)
   out/                        receiver JSONL output (created on run)
 ```
 

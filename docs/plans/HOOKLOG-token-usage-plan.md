@@ -1,6 +1,6 @@
 # HOOKLOG token, cost and model usage: plan
 
-**Status:** plan only, nothing built. Written 2026-12-06 by a Claude Fable 5.2 planning subagent for Kyle.
+**Status:** plan; M0 facts verified 2026-12-06 (see §10.3); SPEC in reviews/claude-usage/SPEC.md. Nothing built. Written 2026-12-06 by a Claude Fable 5.2 planning subagent for Kyle.
 **Branch it was written against:** `claude/claude-hook-log-import-2472a4` at `c825c2a`.
 **Task id for reviews:** `HLUSAGE` (findings rows `HLUSAGE-<LENS>-<round>-<n>`).
 
@@ -546,39 +546,53 @@ No reviewer and no builder subagent receives real data at any step.
 | Q8 | Extend the job-search hook to log `UserPromptSubmit` and `Stop` (and the Agent tool's spawned id)? It would make turn joins exact and give tool-less turns a span | Separate follow-up, as SPEC §2 already proposes. Not blocking |
 | Q9 | Other-vendor reviewer for SEC on M1? | Yes, by Hivemind handoff, with a same-vendor fallback if unclaimed (as happened in r6) |
 | Q10 | Should the M7-B OTel path be switched on for future sessions so those get exact usage without transcripts? | Worth doing, outside this plan |
+| Q11 (new in M0) | Should the transcript `cost-state` record (Claude Code's own cumulative per-model tokens and list-price `costUSD`) be read in v1? | No. Allow-list stays minimal. Can be revisited as a cross-check later |
+| Q12 (new in M0) | Should workflow subagent transcripts (`subagents/workflows/<run>/` files) be read, and at what depth? | Only at the fixed depth `<subagents-dir>/workflows/<run>/agent-<id>.jsonl`. No general recursion; other names there are ignored and counted |
 
 ### 10.2a Decisions (Kyle, 2026-12-06)
 
 - **Q1: yes.** Reading transcripts is acceptable, in the separate `claude_transcript_usage` package under a G3, with the hook-log converter's guarantee unchanged.
 - **Q3: yes, cost wanted.** Kyle is on a Claude Max subscription, so the cost figure is never his bill: label it everywhere (README, CONTRACT, `cost_basis`, HON lens) as an API list-price equivalent estimate, not money spent. Null for unknown models. M4 stays separable from tokens and model.
 - **Q5: yes, fresh data dir** for sessions already imported without usage.
-- Q2, Q4 and Q6 to Q10: not yet answered; the recommended defaults stand until M0 asks again.
+- **Q2: accepted (recommended default).** One usage `llm.call` span per (owner span, model), not per API request.
+- **Q4: accepted (recommended default).** Usage from turns with no hook-log turn span becomes unattributed ROOT `llm.call` spans, one per (`prompt_id`, model), labelled `parent-unmatched`. No new turn spans; no existing span bytes change.
+- **Q6: accepted (recommended default).** `extract` takes explicit paths only (`--session`, `--transcript`, `--subagents-dir`). No search of the projects folder in v1.
+- **Q7: accepted (recommended default).** Decode-time projection (`object_pairs_hook`), not a hand-written byte scanner, unless SEC raises a concrete finding.
+- **Q8: accepted (recommended default).** Extending the job-search hook (`UserPromptSubmit`, `Stop`, Agent spawned id) stays a separate follow-up; not blocking.
+- **Q9: accepted (recommended default).** Other-vendor SEC reviewer for M1 by Hivemind handoff, same-vendor fallback if unclaimed.
+- **Q10: accepted (recommended default).** Switching on the M7-B OTel path for future sessions is worth doing, outside this plan.
+- **Q11 (new in M0): accepted (recommended default).** The transcript `cost-state` record is NOT read in v1. Allow-list stays minimal. Can be revisited as a cross-check later.
+- **Q12 (new in M0): accepted (recommended default).** Workflow subagent transcripts are read only at the fixed depth `<subagents-dir>/workflows/<run>/agent-<id>.jsonl` (no general recursion). Other names there are ignored and counted.
 
-### 10.3 Assumptions to verify in M0
+- **SPEC rev 2 approved (Kyle, 2026-12-06)** at `reviews/claude-usage/SPEC.md`, with its open items O2-O8 at their defaults and the four review r1 judgment calls confirmed. **O1:** cost is read from the span API and a labelled `convert` total, and Kyle also wants it in the AgentScope UI, as a separate AgentScope-repo task outside this plan. M1 waits for Kyle's go-ahead.
+
+### 10.3 Assumptions and M0 results
+
+Verified 2026-12-06 in M0 against Claude Code 2.1.309-2.1.335. Evidence: key names, types and counts only; full table in reviews/claude-usage/SPEC.md §2 and Hivemind memory mem_01M974WADWHB942MKQ.
 
 Transcript schema (none confirmed from official documentation):
 
-1. Assistant records carry `message.usage` with `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`.
-2. `message.usage.cache_creation.ephemeral_5m_input_tokens` and `.ephemeral_1h_input_tokens` exist.
-3. `message.id`, `message.model`, `requestId`, `sessionId`, `timestamp`, `type` exist with these names.
-4. `agentId` and `isSidechain` exist on subagent records; current versions keep subagent records only in the `subagents/` files.
-5. Whether a `promptId` (or similar) exists on any transcript record, and whether it equals the hook's `prompt_id`.
-6. `tool_use` blocks sit at `message.content[]` with `type` and `id`, and that `id` equals the hook's `tool_use_id`.
-7. One API response is written as several lines sharing `message.id`, and the per-field maximum equals the final usage.
-8. Failed attempts appear as synthetic records (model `<synthetic>`, zero usage) and add no real usage.
-9. Compaction appends and does not rewrite; whether the compaction request's usage is recorded.
-10. Resume and fork behaviour: whether earlier records are copied into a new file and which `sessionId` they carry.
-11. Which API calls are never written to a transcript.
-12. A real user prompt can be told from a tool result using `message.content[].type` alone.
-13. Model id forms seen in practice (dated ids, bracket suffixes) and whether the model regex in 3.2 fits them.
-14. Transcript retention period on this machine.
+1. Assistant records carry `message.usage` with `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`. **Confirmed.** All four are `int` on every assistant record (26,185 of 26,185); other usage keys (`cache_creation`, `server_tool_use`, `speed`, `iterations`) exist and are not read.
+2. `message.usage.cache_creation.ephemeral_5m_input_tokens` and `.ephemeral_1h_input_tokens` exist. **Confirmed.** Both are `int` on 26,185 of 26,185 assistant records.
+3. `message.id`, `message.model`, `requestId`, `sessionId`, `timestamp`, `type` exist with these names. **Confirmed.** `message.id` is a string on all records; the 62 non-`msg_` ids are the synthetic records; `sessionId` and `timestamp` are present on every record that carries them.
+4. `agentId` and `isSidechain` exist on subagent records; current versions keep subagent records only in the `subagents/` files. **Confirmed (with change).** `isSidechain` is true on every subagent-file record and `agentId` equals the file-name id (31,181 of 31,181); main files have no `agentId`. New layout: workflow subagents sit at `<uuid>/subagents/workflows/<run>/agent-<id>.jsonl` (153 files, plus 13 other names).
+5. Whether a `promptId` (or similar) exists on any transcript record, and whether it equals the hook's `prompt_id`. **Confirmed (with change).** `promptId` exists only on user records (17,491 of 17,491), never on assistant records; the hook's `prompt_id` equals the `promptId` of the user record holding each tool call's `tool_result` (6 of 6). `turnPromptId` also appears on 947 main user records.
+6. `tool_use` blocks sit at `message.content[]` with `type` and `id`, and that `id` equals the hook's `tool_use_id`. **Confirmed.** 15,211 `tool_use` blocks carry `id`; the child test matched 3 of 3 hook `tool_use_id` values.
+7. One API response is written as several lines sharing `message.id`, and the per-field maximum equals the final usage. **Confirmed.** Max is correct and last-line is not: usage is identical on every line in 8,761 of 8,762 multi-line groups, and the one exception is a response written twice whose second copy has all-zero usage.
+8. Failed attempts appear as synthetic records (model `<synthetic>`, zero usage) and add no real usage. **Confirmed.** 62 records with model `<synthetic>` have zero usage; 57 carry `isApiErrorMessage: true`. Retries also leave 78 `system` records with subtype `api_error`, with no usage.
+9. Compaction appends and does not rewrite; whether the compaction request's usage is recorded. **Partly confirmed.** Compaction appends: 143 `compact_boundary` `system` records, with earlier assistant records kept in 45 of 46 files. No assistant record or `api-request` for the compaction call was found, so its usage is treated as unrecorded.
+10. Resume and fork behaviour: whether earlier records are copied into a new file and which `sessionId` they carry. **Confirmed.** Copies keep the old `sessionId` (610 records in 2 main files, 221 in 1 subagent file); all 141 affected message ids also appear in another file. New record type `derived-from` (220) lists source sessions.
+11. Which API calls are never written to a transcript. **Partly confirmed.** Transcripts are a lower bound: in 18 of 74 sessions, transcript output tokens are more than 10% below the `cost-state` totals. `api-request` ids (11,807) carry no usage, and title generation and compaction have no assistant record.
+12. A real user prompt can be told from a tool result using `message.content[].type` alone. **Wrong.** Tool results differ from the last real prompt's `promptId` in 1,640 of 9,115 main-thread cases, so content type does not separate them; use the `promptId` change as the prompt boundary (the nearest preceding user record matches 9,102 of 9,115 tool-calling requests).
+13. Model id forms seen in practice (dated ids, bracket suffixes) and whether the model regex in 3.2 fits them. **Confirmed.** `message.model` shapes are opus, sonnet, haiku, fable and `<synthetic>`; all non-synthetic ids fit the 3.2 regex. `requestedModel` carries a bracket suffix on 130 records, so use `message.model`.
+14. Transcript retention period on this machine. **Confirmed.** No `cleanupPeriodDays` is set, so the default of about 30 days applies [DOC]; the oldest file is 32 days old and 9 files are 30-59 days old.
 
 Repo and AgentScope:
 
-15. The mapper passes `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_creation.input_tokens` through as attributes on `llm` spans.
-16. AgentScope accepts `llm.call` spans with a null-free derived time range as children of `run`-kind spans, and root `llm.call` spans, in tree mode.
-17. Whether AgentScope canonical 0.1 accepts `cost_micro_usd` and `cost_basis` on input, and what `cost_basis` values it allows. No AgentScope checkout was available to me.
-18. Whether AgentScope can delete or replace a run.
-19. `scripts/run_offline_tests.py` picks up a new test module without edits.
+15. The mapper passes `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_creation.input_tokens` through as attributes on `llm` spans. **Confirmed (with change).** The keys pass through as plain attributes (`mapper.py:183-188`), but they are not in the `llm` block (`mapper.py:219-236`), so cache tokens are not in receipt `tokens_in` / `tokens_out`.
+16. AgentScope accepts `llm.call` spans with a null-free derived time range as children of `run`-kind spans, and root `llm.call` spans, in tree mode. **Confirmed.** `contracts/trace.py:127-134,293-299` has no kind-versus-parent rule, and `ingest/validate.py:92-105` makes only duplicate ids and parent cycles fatal; multiple roots are allowed. Our `CONTRACT.md:316` and `:378` still need revising in M3.
+17. Whether AgentScope canonical 0.1 accepts `cost_micro_usd` and `cost_basis` on input, and what `cost_basis` values it allows. No AgentScope checkout was available to me. **Wrong as phrased.** The native carrier is `span.cost {amount_micro_usd, basis}` (`contracts/trace.py:258-263,309`), where `basis` is the closed enum `reported` / `estimated` (`trace.py:150-152`). Our `supports_cost` is false, so cost is dropped with a `capability.data_ignored` warning (`validate.py:135-137`).
+18. Whether AgentScope can delete or replace a run. **Answered: no, not in the product.** There is no API or CLI delete (routers are GET/POST only; the CLI has no delete command). Only the library function `delete_run` (`store/repos/runs.py:133-184`) exists, and nothing calls it.
+19. `scripts/run_offline_tests.py` picks up a new test module without edits. **Confirmed.** `run_offline_tests.py:37-50` runs `unittest discover` with the default `test*.py` pattern and no hard-coded list, so a new module is found automatically.
 
 Confirmed from documentation, for contrast: hooks receive `session_id`, `prompt_id` and `transcript_path`; `SubagentStop` receives `agent_transcript_path`, stored under a nested `subagents/` folder; no listed hook event carries tokens or cost; the Agent tool response's `usage` covers only the final request; the transcript can lag; Claude Code's own cost figure is a client-side list-price estimate; the OTel `api_request` event carries tokens, `cost_usd_micros`, `model`, `request_id`, `session.id`, `prompt.id` and `agent_id`.
