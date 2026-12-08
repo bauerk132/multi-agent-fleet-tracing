@@ -24,7 +24,7 @@ prints {"error": "<code>"} and exits 2, except no_rows (exit 1):
 
 A success prints the sorted counters (all ints) as one JSON object and exits 0. Nothing
 printed contains a path, an input value or a traceback. The write is atomic (temp file
-in the output directory, fsync, os.replace), as in claude_hook_log/cli.py.
+in the output directory, fsync, and no-overwrite publication).
 
 Stdlib only.
 """
@@ -76,7 +76,6 @@ def _write_atomic(out_path, raw):
         fd, temp = tempfile.mkstemp(dir=out_dir, prefix=".cu-extract-", suffix=".tmp")
     except OSError:
         raise _Refusal("output_unwritable")
-    moved = False
     try:
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -88,13 +87,16 @@ def _write_atomic(out_path, raw):
         if os.path.lexists(out_path):
             raise _Refusal("output_exists")
         try:
-            os.replace(temp, out_path)
+            if os.name == "nt":
+                os.rename(temp, out_path)
+            else:
+                os.link(temp, out_path)
+        except FileExistsError:
+            raise _Refusal("output_exists")
         except OSError:
             raise _Refusal("output_unwritable")
-        moved = True
     finally:
-        if not moved:
-            _remove_quietly(temp)
+        _remove_quietly(temp)
 
 
 def _extract(session, transcript, subagents_dir, out_path):

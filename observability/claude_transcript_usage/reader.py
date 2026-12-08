@@ -21,6 +21,7 @@ Stdlib only. tests/test_claude_transcript_usage.py checks these rules with the a
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -192,6 +193,7 @@ def _classify(raw, kind, file_agent_id, session):
 
 def _user_event(rec):
     prompt = _valid_uuid(rec.get("promptId"))
+    invalid = rec.get("promptId") is not None and prompt is None
     results = []
     message = rec.get("message")
     if isinstance(message, dict):
@@ -202,7 +204,9 @@ def _user_event(rec):
                     tool_id = block.get("tool_use_id")
                     if _vocab.is_safe_tool_id(tool_id):
                         results.append(tool_id)
-    return ("user", prompt, tuple(results))
+                    elif tool_id is not None:
+                        invalid = True
+    return ("user", prompt, tuple(results), invalid)
 
 
 def _assistant_event(rec):
@@ -305,7 +309,7 @@ class _Group:
     """One response (message.id, else requestId): per-field max over its lines."""
 
     __slots__ = ("ts_ns", "models", "speeds", "bracket", "tool_ids", "maxes", "invalid",
-                 "zero_lines", "agent_ids", "derived", "position_prompt")
+                 "zero_lines", "agent_ids", "derived", "position_prompt", "position_invalid")
 
     def __init__(self):
         self.ts_ns = None
@@ -319,6 +323,7 @@ class _Group:
         self.agent_ids = set()
         self.derived = []
         self.position_prompt = None
+        self.position_invalid = False
 
     def add_line(self, fields):
         _key, ts_ns, model, speed, bracket, tool_ids, values, invalid = fields
@@ -356,11 +361,13 @@ class _Group:
         self.derived.append(derived)
 
 
-def _derive_prompt(group, tool_results):
+def _derive_prompt(group, tool_results, tool_invalid):
     """SPEC 5.1 inside one file. Returns (prompt_id, basis, conflict)."""
     values = set()
     conflict = False
+    matched_invalid = False
     for tool_id in group.tool_ids:
+        matched_invalid = matched_invalid or tool_invalid.get(tool_id, False)
         found = tool_results.get(tool_id)
         if found is None:
             continue
@@ -368,10 +375,12 @@ def _derive_prompt(group, tool_results):
             conflict = True
         else:
             values.add(found)
+    group.invalid = group.invalid or matched_invalid
     if conflict or len(values) > 1:
         return None, None, True
     if len(values) == 1:
         return next(iter(values)), "tool_result", False
+    group.invalid = group.invalid or group.position_invalid
     if group.position_prompt is None:
         return None, None, False
     return group.position_prompt, "position", False
@@ -382,9 +391,14 @@ class _FileState:
         self.groups = {}
         self.tool_results = {}
         self.last_user_prompt = None
+        self.last_user_invalid = False
+        self.tool_invalid = {}
 
-    def add_user(self, prompt, tool_ids):
+    def add_user(self, prompt, tool_ids, invalid):
         self.last_user_prompt = prompt
+        self.last_user_invalid = invalid
+        for tool_id in tool_ids:
+            self.tool_invalid[tool_id] = self.tool_invalid.get(tool_id, False) or invalid
         if prompt is None:
             return
         for tool_id in tool_ids:
@@ -400,6 +414,7 @@ class _FileState:
         if group is None:
             group = _Group()
             group.position_prompt = self.last_user_prompt
+            group.position_invalid = self.last_user_invalid
             self.groups[key] = group
             if len(self.groups) > MAX_ROWS:
                 raise ReaderError("too_many_rows")
@@ -409,120 +424,469 @@ class _FileState:
 # --- paths (SPEC 3.5) -------------------------------------------------------------
 
 
-def _fs(path):
-    """On Windows, open through the extended-length prefix; elsewhere the path as given."""
-    if os.name != "nt":
-        return path
-    full = os.path.abspath(path)
-    if full.startswith("\\\\?\\"):
-        return full
-    if full.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + full[2:]
-    return "\\\\?\\" + full
-
-
-def _is_reparse(st):
-    """True for a symlink, or on Windows any reparse point (junction included)."""
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-def _lstat(path):
-    try:
-        return os.lstat(path)
-    except OSError:
+def _child_name(name):
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or (os.name == "nt" and "\\" in name) or "\x00" in name):
         raise ReaderError("input_unreadable")
+    return name
 
 
-def _regular_file(path):
-    st = _lstat(path)
-    if _is_reparse(st) or not stat.S_ISREG(st.st_mode):
-        raise ReaderError("input_not_regular")
-    return st
+class _PosixFile:
+    def __init__(self, fd, size):
+        self.fd = fd
+        self.size = size
+
+    @contextlib.contextmanager
+    def stream(self):
+        # Duplicate the already validated open file description, never reopen by name.
+        fd = os.dup(self.fd)
+        try:
+            handle = os.fdopen(fd, "rb")
+            fd = None
+            with handle:
+                yield handle
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
-def _plain_dir(path):
-    st = _lstat(path)
-    if _is_reparse(st) or not stat.S_ISDIR(st.st_mode):
-        raise ReaderError("input_not_regular")
+class _PosixPaths:
+    @staticmethod
+    def anchor(path):
+        path = os.fsdecode(os.fspath(path))
+        if not path or "\x00" in path:
+            raise ReaderError("input_unreadable")
+        trailing_separator = path.endswith("/")
+        if not path.startswith("/"):
+            path = os.getcwd() + "/" + path
+        components = tuple(part for part in path.split("/") if part)
+        if trailing_separator:
+            components += (".",)
+        return _PosixPaths._root(), components
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _root():
+        if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")):
+            raise ReaderError("input_unreadable")
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise ReaderError("input_not_regular")
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def directory(parent, name, *, optional=False):
+        _child_name(name)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=parent)
+        except OSError:
+            # Inspect the entry itself only to distinguish an ordinary nondirectory
+            # from a link. Neither case is subsequently opened or followed here.
+            try:
+                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError:
+                raise ReaderError("input_unreadable")
+            if stat.S_ISLNK(st.st_mode):
+                raise ReaderError("input_not_regular")
+            if not stat.S_ISDIR(st.st_mode):
+                if optional:
+                    yield None
+                    return
+                raise ReaderError("input_not_regular")
+            raise ReaderError("input_unreadable")
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise ReaderError("input_not_regular")
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def names(directory):
+        with os.scandir(directory) as entries:
+            return [_child_name(entry.name) for entry in entries]
+
+    @staticmethod
+    @contextlib.contextmanager
+    def file(parent, name):
+        _child_name(name)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except OSError:
+            try:
+                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError:
+                raise ReaderError("input_unreadable")
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ReaderError("input_not_regular")
+            raise ReaderError("input_unreadable")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ReaderError("input_not_regular")
+            yield _PosixFile(fd, st.st_size)
+        finally:
+            os.close(fd)
 
 
-def _names(path):
-    try:
-        with os.scandir(path) as entries:
-            return sorted(entry.name for entry in entries)
-    except OSError:
-        raise ReaderError("input_unreadable")
+if os.name == "nt":
+    # Windows-only, descriptor-relative reader backend. Embedded in reader.py.
+    import ctypes
+    import ctypes.wintypes as _wt
+    import ntpath
+    import msvcrt
+
+
+    class _WindowsPaths:
+        class _Unicode(ctypes.Structure):
+            _fields_ = (("Length", _wt.USHORT), ("MaximumLength", _wt.USHORT),
+                        ("Buffer", _wt.LPWSTR))
+
+        class _Attributes(ctypes.Structure):
+            _fields_ = (("Length", _wt.ULONG), ("RootDirectory", _wt.HANDLE),
+                        ("ObjectName", ctypes.c_void_p), ("Attributes", _wt.ULONG),
+                        ("SecurityDescriptor", ctypes.c_void_p),
+                        ("SecurityQualityOfService", ctypes.c_void_p))
+
+        class _Io(ctypes.Structure):
+            _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t))
+
+        class _Tag(ctypes.Structure):
+            _fields_ = (("attributes", _wt.DWORD), ("tag", _wt.DWORD))
+
+        class _Standard(ctypes.Structure):
+            _fields_ = (("allocation", ctypes.c_longlong), ("end", ctypes.c_longlong),
+                        ("links", _wt.DWORD), ("delete_pending", ctypes.c_ubyte),
+                        ("directory", ctypes.c_ubyte))
+
+        def __init__(self):
+            self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+            self._nt = ctypes.WinDLL("ntdll")
+            self._k.CreateFileW.argtypes = (_wt.LPCWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p,
+                                           _wt.DWORD, _wt.DWORD, _wt.HANDLE)
+            self._k.CreateFileW.restype = _wt.HANDLE
+            self._k.CloseHandle.argtypes = (_wt.HANDLE,)
+            self._k.GetFileType.argtypes = (_wt.HANDLE,)
+            self._k.GetFileType.restype = _wt.DWORD
+            self._k.GetFileInformationByHandleEx.argtypes = (_wt.HANDLE, ctypes.c_int,
+                                                             ctypes.c_void_p, _wt.DWORD)
+            self._k.GetFileInformationByHandleEx.restype = _wt.BOOL
+            self._k.GetCurrentProcess.restype = _wt.HANDLE
+            self._k.DuplicateHandle.argtypes = (_wt.HANDLE, _wt.HANDLE, _wt.HANDLE,
+                                                ctypes.POINTER(_wt.HANDLE), _wt.DWORD,
+                                                _wt.BOOL, _wt.DWORD)
+            self._k.DuplicateHandle.restype = _wt.BOOL
+            self._nt.NtCreateFile.argtypes = (ctypes.POINTER(_wt.HANDLE), _wt.ULONG,
+                ctypes.POINTER(self._Attributes), ctypes.POINTER(self._Io), ctypes.c_void_p,
+                _wt.ULONG, _wt.ULONG, _wt.ULONG, _wt.ULONG, ctypes.c_void_p, _wt.ULONG)
+            self._nt.NtCreateFile.restype = ctypes.c_long
+            self._active_stream = False
+
+        @staticmethod
+        def _component(name):
+            if (not isinstance(name, str) or not name or name in (".", "..")
+                    or any(c in name for c in '\\/\x00:*?"<>|')
+                    or name[-1] in " ." or any(ord(c) < 32 for c in name)):
+                raise ReaderError("input_unreadable")
+            stem = name.split(".", 1)[0].upper()
+            if (stem in ("CON", "PRN", "AUX", "NUL") or
+                    re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem)):
+                raise ReaderError("input_unreadable")
+            if len(name.encode("utf-16-le", "surrogatepass")) > 65534:
+                raise ReaderError("input_unreadable")
+            return name
+
+        def _inspect(self, handle):
+            if self._k.GetFileType(handle) != 1:
+                raise ReaderError("input_not_regular")
+            tag = self._Tag()
+            standard = self._Standard()
+            if not self._k.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
+                raise ReaderError("input_unreadable")
+            if tag.attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ReaderError("input_not_regular")
+            if not self._k.GetFileInformationByHandleEx(handle, 1, ctypes.byref(standard), ctypes.sizeof(standard)):
+                raise ReaderError("input_unreadable")
+            return bool(standard.directory), standard.end
+
+        @contextlib.contextmanager
+        def _owned(self, handle):
+            try:
+                yield handle
+            finally:
+                self._k.CloseHandle(handle)
+
+        def anchor(self, path):
+            try:
+                path = os.fsdecode(os.fspath(path))
+                if not path:
+                    raise ReaderError("input_unreadable")
+                path = path.replace("/", "\\")
+                trailing_separator = path.endswith("\\")
+                # Drive-relative, root-relative, and device namespaces have ambiguous semantics.
+                if path.startswith("\\\\.\\") or path.startswith("\\??\\"):
+                    raise ReaderError("input_unreadable")
+                if path.startswith("\\\\?\\"):
+                    tail = path[4:]
+                    if tail.upper().startswith("UNC\\"):
+                        path = "\\\\" + tail[4:]
+                    elif len(tail) >= 3 and tail[1:3] == ":\\" and tail[0].isascii() and tail[0].isalpha():
+                        path = tail
+                    else:
+                        raise ReaderError("input_unreadable")
+                drive, rest = ntpath.splitdrive(path)
+                if not drive:
+                    base_drive, base_rest = ntpath.splitdrive(os.getcwd())
+                    if not base_drive or not base_rest.startswith("\\"):
+                        raise ReaderError("input_unreadable")
+                    drive = base_drive
+                    if not rest.startswith("\\"):
+                        rest = base_rest.rstrip("\\") + "\\" + rest
+                elif not rest.startswith("\\"):
+                    # Resolve only the drive's current directory, never the supplied tail.
+                    if len(drive) != 2 or drive[1] != ":":
+                        raise ReaderError("input_unreadable")
+                    resolved_drive, base_rest = ntpath.splitdrive(ntpath.abspath(drive + "."))
+                    if resolved_drive.lower() != drive.lower() or not base_rest.startswith("\\"):
+                        raise ReaderError("input_unreadable")
+                    rest = base_rest.rstrip("\\") + "\\" + rest
+                parts = tuple(p if p in (".", "..") else self._component(p)
+                              for p in rest.split("\\") if p)
+                if trailing_separator:
+                    parts += (".",)
+                if drive.startswith("\\\\"):
+                    server_share = drive[2:].split("\\")
+                    if len(server_share) != 2:
+                        raise ReaderError("input_unreadable")
+                    for item in server_share:
+                        self._component(item)
+                    root = "\\\\?\\UNC\\" + drive[2:] + "\\"
+                elif len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":":
+                    root = "\\\\?\\" + drive + "\\"
+                else:
+                    raise ReaderError("input_unreadable")
+                handle = self._k.CreateFileW(root, 0x80000000, 7, None, 3, 0x02200000, None)
+                if handle == ctypes.c_void_p(-1).value:
+                    raise ReaderError("input_unreadable")
+                try:
+                    isdir, _ = self._inspect(handle)
+                    if not isdir:
+                        raise ReaderError("input_not_regular")
+                    owned = self._owned(handle)
+                    handle = None
+                    return owned, parts
+                finally:
+                    if handle is not None:
+                        self._k.CloseHandle(handle)
+            except (OSError, ValueError, TypeError, UnicodeError):
+                raise ReaderError("input_unreadable")
+
+        def _open(self, parent, name):
+            self._component(name)
+            encoded = name.encode("utf-16-le", "surrogatepass")
+            buf = ctypes.create_unicode_buffer(name)
+            uni = self._Unicode(len(encoded), len(encoded), ctypes.cast(buf, _wt.LPWSTR))
+            attrs = self._Attributes(ctypes.sizeof(self._Attributes), parent,
+                                     ctypes.cast(ctypes.pointer(uni), ctypes.c_void_p), 0x40, None, None)
+            ios = self._Io()
+            handle = _wt.HANDLE()
+            status = self._nt.NtCreateFile(ctypes.byref(handle), 0x00100081, ctypes.byref(attrs),
+                                          ctypes.byref(ios), None, 0, 7, 1,
+                                          0x00200020, None, 0)
+            if status < 0:
+                raise ReaderError("input_unreadable")
+            return handle.value
+
+        @contextlib.contextmanager
+        def directory(self, parent, name, *, optional=False):
+            handle = self._open(parent, name)
+            with self._owned(handle):
+                isdir, _ = self._inspect(handle)
+                if not isdir:
+                    if optional:
+                        yield None
+                        return
+                    raise ReaderError("input_not_regular")
+                yield handle
+
+        def names(self, directory):
+            # FILE_ID_BOTH_DIR_INFO: variable UTF-16 filename begins at byte 104.
+            size = 65536
+            buf = ctypes.create_string_buffer(size)
+            result = []
+            kind = 11
+            while True:
+                if not self._k.GetFileInformationByHandleEx(directory, kind, buf, size):
+                    if ctypes.get_last_error() == 18:
+                        return result
+                    raise ReaderError("input_unreadable")
+                kind = 10
+                offset = 0
+                while True:
+                    if offset + 104 > size:
+                        raise ReaderError("input_unreadable")
+                    next_offset = ctypes.c_uint32.from_buffer(buf, offset).value
+                    length = ctypes.c_uint32.from_buffer(buf, offset + 60).value
+                    end = offset + 104 + length
+                    if length % 2 or end > size or (next_offset and (next_offset < 104 or offset + next_offset > size or end > offset + next_offset)):
+                        raise ReaderError("input_unreadable")
+                    try:
+                        name = bytes(buf[offset + 104:end]).decode("utf-16-le", "surrogatepass")
+                    except UnicodeError:
+                        raise ReaderError("input_unreadable")
+                    if name not in (".", ".."):
+                        result.append(name)
+                    if not next_offset:
+                        break
+                    offset += next_offset
+
+        class _File:
+            def __init__(self, backend, handle, size):
+                self.backend = backend
+                self.handle = handle
+                self.size = size
+
+            @contextlib.contextmanager
+            def stream(self):
+                backend = self.backend
+                if backend._active_stream or self.handle is None:
+                    raise ReaderError("input_unreadable")
+                backend._active_stream = True
+                dup = _wt.HANDLE()
+                fd = None
+                try:
+                    process = backend._k.GetCurrentProcess()
+                    if not backend._k.DuplicateHandle(process, self.handle, process, ctypes.byref(dup), 0, False, 2):
+                        raise ReaderError("input_unreadable")
+                    try:
+                        fd = msvcrt.open_osfhandle(dup.value, os.O_RDONLY | os.O_BINARY)
+                        dup.value = None
+                        stream = os.fdopen(fd, "rb")
+                        fd = None
+                        with stream:
+                            yield stream
+                    except OSError:
+                        raise ReaderError("input_unreadable")
+                finally:
+                    try:
+                        if fd is not None:
+                            os.close(fd)
+                    finally:
+                        try:
+                            if dup.value is not None:
+                                backend._k.CloseHandle(dup)
+                        finally:
+                            backend._active_stream = False
+
+        @contextlib.contextmanager
+        def file(self, parent, name):
+            handle = self._open(parent, name)
+            with self._owned(handle):
+                isdir, size = self._inspect(handle)
+                if isdir or size < 0:
+                    raise ReaderError("input_not_regular")
+                item = self._File(self, handle, size)
+                try:
+                    yield item
+                finally:
+                    item.handle = None
+
 
 
 class _Input:
-    __slots__ = ("path", "kind", "agent_id", "size")
+    __slots__ = ("kind", "agent_id", "size", "file")
 
-    def __init__(self, path, kind, agent_id, size):
-        self.path = path
+    def __init__(self, kind, agent_id, file):
         self.kind = kind
         self.agent_id = agent_id
-        self.size = size
+        self.file = file
+        self.size = file.size
 
 
-def _agent_files(directory, kind, found, counters):
-    """Add the agent-<id>.jsonl files of one directory; count every other entry."""
-    for name in _names(directory):
-        match = _vocab.AGENT_FILE_RE.fullmatch(name)
-        if match is None:
-            counters["files_ignored_name"] += 1
+def _open_parent(backend, path, stack, *, directory=False):
+    root, parts = backend.anchor(path)
+    components = parts if directory else parts[:-1]
+    # Plan every checked descent and the last use of each checked parent.
+    steps = []
+    ancestry = [0]
+    last_use = {}
+    for part in components:
+        if part == ".":
             continue
-        path = os.path.join(directory, name)
-        st = _regular_file(path)
-        found.append(_Input(path, kind, match.group(1), st.st_size))
-        if len(found) > MAX_SUBAGENT_FILES:
-            raise ReaderError("too_many_files")
+        if part == "..":
+            if len(ancestry) > 1:
+                ancestry.pop()
+            continue
+        parent_id = ancestry[-1]
+        node_id = len(steps) + 1
+        steps.append((parent_id, part))
+        last_use[parent_id] = node_id
+        ancestry.append(node_id)
+    final_id = ancestry[-1]
+    last_use[final_id] = len(steps) + 1
+
+    with contextlib.ExitStack() as cleanup:
+        def own(context):
+            owner = contextlib.ExitStack()
+            cleanup.callback(owner.close)
+            return owner, owner.enter_context(context)
+
+        live = {0: own(root)}
+        for node_id, (parent_id, part) in enumerate(steps, 1):
+            parent_owner, parent = live[parent_id]
+            owner, child = own(backend.directory(parent, _child_name(part)))
+            live[node_id] = (owner, child)
+            if last_use[parent_id] == node_id:
+                parent_owner.close()
+                del live[parent_id]
+            if node_id not in last_use:
+                owner.close()
+                del live[node_id]
+        if not directory and (not parts or parts[-1] in (".", "..")):
+            raise ReaderError("input_not_regular")
+        owner, final = live[final_id]
+        stack.enter_context(owner.pop_all())
+        return final, parts
 
 
-def _subagent_inputs(subagents_dir, counters):
-    root = _fs(subagents_dir)
-    _plain_dir(root)
-    found = []
-    for name in _names(root):
-        path = os.path.join(root, name)
+def _visit_subagents(backend, root, counters, visit):
+    """Discover afresh under checked handles; visit one opened file at a time."""
+    # Kind order matches the former global (kind, path) sort without retaining
+    # a selection or treating an earlier listing as permission to open a file.
+    for name in sorted(backend.names(root)):
+        _child_name(name)
         match = _vocab.AGENT_FILE_RE.fullmatch(name)
         if match is not None:
-            st = _regular_file(path)
-            found.append(_Input(path, "subagent", match.group(1), st.st_size))
-            if len(found) > MAX_SUBAGENT_FILES:
-                raise ReaderError("too_many_files")
-        elif name == "workflows":
-            st = _lstat(path)
-            if _is_reparse(st):
-                raise ReaderError("input_not_regular")
-            if not stat.S_ISDIR(st.st_mode):
+            visit(root, name, "subagent", match.group(1))
+            continue
+        if name != "workflows":
+            counters["files_ignored_name"] += 1
+            continue
+        with backend.directory(root, name, optional=True) as workflows:
+            if workflows is None:
                 counters["files_ignored_name"] += 1
                 continue
-            _workflow_inputs(path, found, counters)
-        else:
-            counters["files_ignored_name"] += 1
-    return found
-
-
-def _workflow_inputs(workflows, found, counters):
-    for name in _names(workflows):
-        path = os.path.join(workflows, name)
-        if _vocab.RUN_RE.fullmatch(name) is None:
-            counters["files_ignored_name"] += 1
-            continue
-        st = _lstat(path)
-        if _is_reparse(st):
-            raise ReaderError("input_not_regular")
-        if not stat.S_ISDIR(st.st_mode):
-            counters["files_ignored_name"] += 1
-            continue
-        _agent_files(path, "workflow", found, counters)
-
-
-def _order_files(files):
-    """Processing order. Output must not depend on it (SPEC 4.8); tests patch this."""
-    return sorted(files, key=lambda item: (item.kind, item.path))
+            for run_name in sorted(backend.names(workflows)):
+                _child_name(run_name)
+                if _vocab.RUN_RE.fullmatch(run_name) is None:
+                    counters["files_ignored_name"] += 1
+                    continue
+                with backend.directory(workflows, run_name, optional=True) as run:
+                    if run is None:
+                        counters["files_ignored_name"] += 1
+                        continue
+                    for file_name in sorted(backend.names(run)):
+                        _child_name(file_name)
+                        match = _vocab.AGENT_FILE_RE.fullmatch(file_name)
+                        if match is None:
+                            counters["files_ignored_name"] += 1
+                            continue
+                        visit(run, file_name, "workflow", match.group(1))
 
 
 # --- reading one file ---------------------------------------------------------------
@@ -530,14 +894,12 @@ def _order_files(files):
 
 def _read_file(item, session, counters, global_state):
     """Read one file line by line. Returns (FileState, kept records, bytes read)."""
-    try:
-        handle = open(item.path, "rb")
-    except OSError:
-        raise ReaderError("input_unreadable")
+    if item.size > MAX_FILE_BYTES:
+        raise ReaderError("file_too_large")
     state = _FileState()
     kept = 0
     size = 0
-    with handle:
+    with item.file.stream() as handle:
         while True:
             try:
                 line = handle.readline(MAX_LINE_BYTES + 1)
@@ -551,10 +913,10 @@ def _read_file(item, session, counters, global_state):
             if global_state[0] + size > MAX_TOTAL_BYTES:
                 raise ReaderError("input_too_large")
             counters["records_read"] += 1
-            if len(line) > MAX_LINE_BYTES and not line.endswith(b"\n"):
+            if len(line) > MAX_LINE_BYTES:
                 # Over the line cap: skip to the newline in fixed-size chunks.
                 counters[_OVERSIZE] += 1
-                while True:
+                while not line.endswith(b"\n"):
                     try:
                         chunk = handle.readline(_SKIP_CHUNK)
                     except OSError:
@@ -573,7 +935,7 @@ def _read_file(item, session, counters, global_state):
                 continue
             kept += 1
             if event[0] == "user":
-                state.add_user(event[1], event[2])
+                state.add_user(event[1], event[2], event[3])
             elif event[0] == "assistant":
                 state.add_assistant(event[1])
             elif event[0] == "synthetic":
@@ -587,51 +949,77 @@ def _read_file(item, session, counters, global_state):
 
 
 def read_session(session, transcript, subagents_dir=None):
-    """Read the main transcript and the subagent files of one session.
-
-    Raises ReaderError (fixed code, no partial output). Returns a ReadResult.
-    """
+    """Read from checked handles in two independent bounded passes."""
     session_id = _valid_uuid(session)
     if session_id is None:
         raise ReaderError("session_invalid")
     counters = {name: 0 for name in _vocab.COUNTER_NAMES}
+    backend = _WindowsPaths() if os.name == "nt" else _PosixPaths
+    try:
+        with contextlib.ExitStack() as directories:
+            parent, parts = _open_parent(backend, transcript, directories)
+            # Advisory metadata only: stable over-limit selections fail before
+            # reading content. No identities or selections survive this pass.
+            advisory = {"count": 0, "total": 0, "large": False}
+            def check_metadata(parent, name, kind, agent_id):
+                with backend.file(parent, _child_name(name)) as file:
+                    if kind != "main":
+                        advisory["count"] += 1
+                        if advisory["count"] > MAX_SUBAGENT_FILES:
+                            raise ReaderError("too_many_files")
+                    advisory["large"] |= file.size > MAX_FILE_BYTES
+                    advisory["total"] += file.size
+            check_metadata(parent, parts[-1], "main", None)
+            root = None
+            if subagents_dir is not None:
+                root, _ = _open_parent(backend, subagents_dir, directories, directory=True)
+                _visit_subagents(backend, root,
+                                 {name: 0 for name in _vocab.COUNTER_NAMES}, check_metadata)
+            if advisory["large"]:
+                raise ReaderError("file_too_large")
+            if advisory["total"] > MAX_TOTAL_BYTES:
+                raise ReaderError("input_too_large")
 
-    main_path = _fs(transcript)
-    main_st = _regular_file(main_path)
-    inputs = [_Input(main_path, "main", None, main_st.st_size)]
-    if subagents_dir is not None:
-        inputs.extend(_subagent_inputs(subagents_dir, counters))
-    for item in inputs:
-        if item.size > MAX_FILE_BYTES:
-            raise ReaderError("file_too_large")
-    if sum(item.size for item in inputs) > MAX_TOTAL_BYTES:
-        raise ReaderError("input_too_large")
-
-    groups = {}
-    total_bytes = [0]
-    records_kept = 0
-    for item in _order_files(inputs):
-        state, kept, size = _read_file(item, session_id, counters, total_bytes)
-        total_bytes[0] += size
-        records_kept += kept
-        counters["files_read"] += 1
-        if item.kind == "subagent":
-            counters["files_subagent"] += 1
-        elif item.kind == "workflow":
-            counters["files_workflow"] += 1
-        for key, file_group in state.groups.items():
-            derived = _derive_prompt(file_group, state.tool_results)
-            target = groups.get(key)
-            if target is None:
-                target = _Group()
-                groups[key] = target
-                if len(groups) > MAX_ROWS:
-                    raise ReaderError("too_many_rows")
-            target.merge_file_group(file_group, item.agent_id, derived)
-
-    rows = [_finish_row(key, group, counters) for key, group in groups.items()]
-    counters["rows_written"] = len(rows)
-    return ReadResult(session_id, counters, rows, records_kept)
+            groups = {}
+            total_bytes = [0]
+            records_kept = [0]
+            count = [0]
+            def consume(parent, name, kind, agent_id):
+                with backend.file(parent, _child_name(name)) as file:
+                    if kind != "main":
+                        count[0] += 1
+                        if count[0] > MAX_SUBAGENT_FILES:
+                            raise ReaderError("too_many_files")
+                    if file.size > MAX_FILE_BYTES:
+                        raise ReaderError("file_too_large")
+                    if total_bytes[0] + file.size > MAX_TOTAL_BYTES:
+                        raise ReaderError("input_too_large")
+                    item = _Input(kind, agent_id, file)
+                    state, kept, size = _read_file(item, session_id, counters, total_bytes)
+                    total_bytes[0] += size
+                    records_kept[0] += kept
+                    counters["files_read"] += 1
+                    if kind == "subagent":
+                        counters["files_subagent"] += 1
+                    elif kind == "workflow":
+                        counters["files_workflow"] += 1
+                    for key, file_group in state.groups.items():
+                        derived = _derive_prompt(file_group, state.tool_results, state.tool_invalid)
+                        target = groups.get(key)
+                        if target is None:
+                            target = _Group()
+                            groups[key] = target
+                            if len(groups) > MAX_ROWS:
+                                raise ReaderError("too_many_rows")
+                        target.merge_file_group(file_group, agent_id, derived)
+            consume(parent, parts[-1], "main", None)
+            if root is not None:
+                _visit_subagents(backend, root, counters, consume)
+            rows = [_finish_row(key, group, counters) for key, group in groups.items()]
+            counters["rows_written"] = len(rows)
+            return ReadResult(session_id, counters, rows, records_kept[0])
+    except OSError:
+        raise ReaderError("input_unreadable")
 
 
 def _finish_row(key, group, counters):

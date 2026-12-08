@@ -18,7 +18,7 @@ python -m claude_transcript_usage extract --session <uuid> --transcript <main.js
 
 - The transcript base name must be `<session>.jsonl` (the UUID is compared lower-cased; the extension is exact).
 - `--subagents-dir` is optional. Two shapes are read: `<dir>/agent-<id>.jsonl` and `<dir>/workflows/<run>/agent-<id>.jsonl`. `<id>` and `<run>` match `[A-Za-z0-9_-]{1,64}`. Any other name, or a deeper path, is ignored and counted in `files_ignored_name`. There is no other recursion.
-- `--out` must not exist. The write is atomic (temp file, fsync, `os.replace`).
+- `--out` must not exist. The write uses a sibling temp file and fsync, then publishes atomically without overwriting an existing destination. Unsupported publication filesystems are refused.
 - Symlinks, junctions and reparse points are refused with `input_not_regular`.
 
 ## Exit statuses and refusals
@@ -45,7 +45,7 @@ printed contains a path, an input value, an exception message or a traceback.
 | `no_rows` | Zero rows were kept (exit 1). |
 
 A line over 32 MiB is not a refusal: it is skipped and counted in `records_oversize`.
-Every cap is "at the cap passes, one over refuses".
+For the other caps, at the cap passes and one over refuses.
 
 ## Counters
 
@@ -83,7 +83,7 @@ Coordinator rulings (each has a test):
 5. A non-bool `isSidechain` is treated as absent: the record stays in the main file, and in a subagent file it is `records_agent_mismatch`.
 6. `_vocab.py` holds its own copy of the `safe_text(value, 256)` rules used for tool-use ids. `reader.py` does not import `claude_hook_log`. A test pins the same verdict on a 40-string corpus against `claude_hook_log.convert.safe_text`.
 7. A `sessionId` that is absent or not a UUID is `records_foreign_session`.
-8. The long-path test builds a path over 260 characters at test time and skips, with a printed reason naming the OS limit, only where the OS cannot create one. On Windows the reader opens files with the `\\?\` extended-length prefix.
+8. The long-path test builds a path over 260 characters at test time and skips, with a printed reason naming the OS limit, only where the OS cannot create one. The reader supports long Windows paths through its native handle-based traversal.
 
 Mechanical choices where the SPEC is silent (small, listed in the done note):
 
@@ -91,7 +91,7 @@ Mechanical choices where the SPEC is silent (small, listed in the done note):
 - Order of checks per line: bad JSON, oversize, type, skipped type, sessionId, isSidechain, agentId. A skipped type is counted before the session check.
 - Timestamps need `T`, a zone (`Z` or `+hh:mm`), at most 9 fractional digits, and a date from 1970; anything else gives `ts_ns` null. The earliest valid timestamp over a group wins.
 - `speed`: `standard` stays; any other string is `other`; non-string is null. Two files that disagree on model or speed give null plus `rows_model_conflict` or `rows_speed_conflict`.
-- `model` must match `[a-z0-9][a-z0-9._:@+-]{0,63}`; a `[1m]` suffix appears only on `requestedModel` and sets `model_bracket`.
+- `model` must match `[a-z0-9][a-z0-9._:@+-]{0,63}`; a `[1m]` suffix appears only on `requestedModel` and sets `model_bracket`. The sidecar carries accepted model labels and matching subagent file IDs as metadata, including novel labels that meet these rules.
 - Ids match `[A-Za-z0-9_-]{1,128}`; a tool-use id that fails the safe-text rules is dropped and counts once in `rows_field_invalid`.
 - `<synthetic>` responses are dropped before any field or id check.
 - The projection and the stage-two classifier never bind or format an exception: any `Exception` in the per-line function is `records_bad_json`.
@@ -115,3 +115,23 @@ python -m unittest tests.test_claude_transcript_usage -v
 Fixtures are synthetic (`tests/fixtures/claude_transcript_synthetic/`, built by
 `tests/claude_transcript_fixtures.py`). `expected_sidecar.json` is the golden
 output for the committed tree.
+
+### Input path trust boundary
+
+The reader anchors each supplied path at a validated filesystem root and opens each
+component relative to its already opened parent. Directory entries are enumerated
+from that directory handle; selected files are checked and read from the same pinned
+object. Symbolic links and Windows reparse points in selected paths are refused.
+An open handle pins an object, not its contents: another writer can still alter its
+bytes during reading. The streaming limits remain enforced as bytes are read.
+
+The reader makes a metadata-only advisory pass, followed by an independent
+pass that re-enumerates and revalidates selections and reads each checked file
+handle immediately. It keeps the checked main parent and subagent root open,
+with transient directory and file handles. Path traversal retains checked
+ancestors until their last use. Simple path depth and sequential detours do not
+by themselves increase the peak. Nested returns to distinct ancestors can
+require additional simultaneous directory handles. The advisory pass does not
+establish file identity across passes; streaming limits also cover growth.
+Resource exhaustion fails closed with `input_unreadable`. POSIX no-follow,
+directory-relative open and descriptor-based enumeration support are required.
