@@ -1,6 +1,6 @@
 # Claude Code transcript token and usage import: spec (rev 3)
 
-**Status:** rev 3 incorporates the M1 wording Kyle approved on 2026-12-07 in the M1 G3 decision record. M1 D7 acceptance is pending. Kyle approved rev 2 for M0 on 2026-12-06, including O1 to show cost in the AgentScope UI as a separate AgentScope task. See Review resolution (rev 1 → rev 2).
+**Status:** rev 3 incorporates the M1 wording Kyle approved on 2026-12-07 in the M1 G3 decision record. M1 was accepted at `8c03851` on 2026-12-08, under Kyle's one-round D7 exception for that pin (decision (g) in `m1-g3-decisions.md`). D7 in the table below is unchanged for later milestones. Kyle approved rev 2 for M0 on 2026-12-06, including O1 to show cost in the AgentScope UI as a separate AgentScope task. See Review resolution (rev 1 → rev 2).
 **Date:** 2026-12-06. **Task id:** `HLUSAGE` (findings rows `HLUSAGE-<LENS>-<round>-<n>`).
 **Branch:** `claude/charming-golick-cc29d3`.
 **Plan:** `docs/plans/HOOKLOG-token-usage-plan.md`. Option B is chosen: a separate `observability/claude_transcript_usage/` reader with a closed field allow-list writes a usage sidecar (`claude-usage/1`). `python -m claude_hook_log convert --usage <sidecar>` merges it. The bridge live gate accepts the pair `hook-log` + `transcript-usage`.
